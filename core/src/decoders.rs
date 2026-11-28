@@ -6,18 +6,22 @@ use arrow_array::builder::GenericByteBuilder;
 use arrow_array::types::GenericBinaryType;
 use arrow_array::{self, new_empty_array, Array, ArrayRef};
 use arrow_array::{
-    BooleanArray, Date32Array, DurationMicrosecondArray, Float32Array, Float64Array,
-    GenericListArray, GenericStringArray, Int16Array, Int32Array, Int64Array,
-    Time64MicrosecondArray, TimestampMicrosecondArray,
+    BooleanArray, Date32Array, Float32Array, Float64Array, GenericListArray, GenericStringArray,
+    Int16Array, Int32Array, Int64Array, StructArray, Time64MicrosecondArray,
+    TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, FieldRef};
 use std::sync::Arc;
 
 use crate::buffer_view::BufferView;
-use crate::encoders::{PG_BASE_DATE_OFFSET, PG_BASE_TIMESTAMP_OFFSET_US};
+use crate::encoders::{
+    ARRAY_LOWER_BOUND, DATE_INFINITY, DATE_NEG_INFINITY, PG_BASE_DATE_OFFSET,
+    PG_BASE_TIMESTAMP_OFFSET_US, TIMESTAMP_INFINITY, TIMESTAMP_NEG_INFINITY,
+};
 use crate::error::ErrorKind;
+use crate::interval::{interval_fields, PgInterval, INTERVAL_SIZE};
 use crate::numeric::numeric_to_string;
-use crate::pg_schema::{Column, PostgresSchema, PostgresType};
+use crate::pg_schema::{Column, PostgresSchema, PostgresType, MAX_ARRAY_DIMENSIONS};
 
 /// Trait defining the methods needed to decode a Postgres type into an Arrow array
 pub(crate) trait Decoder {
@@ -229,13 +233,28 @@ impl_decode!(Float64Decoder, 8, f64::from_be_bytes, Float64Array);
 fn convert_pg_timestamp_to_arrow_timestamp_microseconds(
     timestamp_us: i64,
 ) -> Result<i64, ErrorKind> {
+    if timestamp_us == TIMESTAMP_INFINITY || timestamp_us == TIMESTAMP_NEG_INFINITY {
+        return Ok(timestamp_us);
+    }
+
     // adjust the timestamp from microseconds since 2000-01-01 to microseconds since 1970-01-01 checking for overflows and underflow
-    timestamp_us
+    let overflow = || {
+        ErrorKind::Decode {
+        reason: "Overflow converting microseconds since 2000-01-01 (Postgres) to microseconds since 1970-01-01 (Arrow)".to_string(),
+        name: "".to_string(),
+    }
+    };
+    let arrow_timestamp_us = timestamp_us
         .checked_add(PG_BASE_TIMESTAMP_OFFSET_US)
-        .ok_or_else(|| ErrorKind::Decode {
-            reason: "Overflow converting microseconds since 2000-01-01 (Postgres) to microseconds since 1970-01-01 (Arrow)".to_string(),
-            name: "".to_string(),
-        })
+        .ok_or_else(overflow)?;
+
+    // One finite timestamp, in the year 294247, lands on the value that means
+    // infinity in Arrow, and would read back as infinity.
+    if arrow_timestamp_us == TIMESTAMP_INFINITY {
+        return Err(overflow());
+    }
+
+    Ok(arrow_timestamp_us)
 }
 
 #[derive(Debug)]
@@ -299,6 +318,12 @@ impl Decoder for TimestampTzMicrosecondDecoder {
 /// Convert Postgres dates (days since 2000-01-01) to Arrow dates (days since 1970-01-01)
 #[inline(always)]
 fn convert_pg_date_to_arrow_date(date: i32) -> Result<i32, ErrorKind> {
+    // Postgres's last and first dates are far from i32's limits, so no finite
+    // date lands on the infinities after the shift.
+    if date == DATE_INFINITY || date == DATE_NEG_INFINITY {
+        return Ok(date);
+    }
+
     date.checked_add(PG_BASE_DATE_OFFSET).ok_or_else(|| ErrorKind::Decode {
         reason: "Overflow converting days since 2000-01-01 (Postgres) to days since 1970-01-01 (Arrow)".to_string(),
         name: "".to_string(),
@@ -334,58 +359,62 @@ impl_decode!(
     Time64MicrosecondArray
 );
 
-/// Convert Postgres durations to Arrow durations (microseconds)
-fn convert_pg_duration_to_arrow_duration(
-    duration_us: i64,
-    duration_days: i32,
-    duration_months: i32,
-) -> Result<i64, ErrorKind> {
-    let days = (duration_days as i64)
-        .checked_mul(24 * 60 * 60 * 1_000_000)
-        .ok_or_else(|| ErrorKind::Decode {
-            reason: "Overflow converting days to microseconds".to_string(),
-            name: "".to_string(),
-        })?;
-    let months = (duration_months as i64)
-        .checked_mul(30 * 24 * 60 * 60 * 1_000_000)
-        .ok_or_else(|| ErrorKind::Decode {
-            reason: "Overflow converting months to microseconds".to_string(),
-            name: "".to_string(),
-        })?;
-
-    duration_us
-        .checked_add(days)
-        .ok_or_else(|| ErrorKind::Decode {
-            reason: "Overflow adding days in microseconds to duration microseconds".to_string(),
-            name: "".to_string(),
-        })
-        .map(|v| {
-            v.checked_add(months).ok_or_else(|| ErrorKind::Decode {
-                reason: "Overflow adding months in microseconds to duration microseconds"
-                    .to_string(),
-                name: "".to_string(),
-            })
-        })?
-}
-
+/// Decodes an interval column into a struct of months, days and microseconds.
 #[derive(Debug)]
-pub struct DurationMicrosecondDecoder {
+pub struct IntervalDecoder {
     name: String,
-    arr: Vec<Option<i64>>,
+    arr: Vec<Option<PgInterval>>,
 }
 
-impl_decode_fallible!(
-    DurationMicrosecondDecoder,
-    16,
-    |b: [u8; 16]| {
-        // Unwrap here since we know the exact size of the array we are passing
-        let duration_us = i64::from_be_bytes(b[..8].try_into().unwrap());
-        let duration_days = i32::from_be_bytes(b[8..12].try_into().unwrap());
-        let duration_months = i32::from_be_bytes(b[12..16].try_into().unwrap());
-        convert_pg_duration_to_arrow_duration(duration_us, duration_days, duration_months)
-    },
-    DurationMicrosecondArray
-);
+impl Decoder for IntervalDecoder {
+    fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
+        let field_size = buf.consume_into_u32()?;
+        if field_size == u32::MAX {
+            self.arr.push(None);
+            return Ok(());
+        }
+
+        if field_size as usize != INTERVAL_SIZE {
+            return Err(ErrorKind::IncompleteData);
+        }
+
+        let data = buf.consume_into_vec_n(INTERVAL_SIZE)?;
+        // The length was checked against INTERVAL_SIZE above, so try_into cannot fail.
+        self.arr
+            .push(Some(PgInterval::decode(data.try_into().unwrap())));
+        Ok(())
+    }
+
+    fn name(&self) -> String {
+        self.name.to_string()
+    }
+
+    fn finish(&mut self, column_len: usize) -> ArrayRef {
+        self.arr.resize(column_len, None);
+        // Taking the values resets the decoder for the next batch.
+        let intervals = std::mem::take(&mut self.arr);
+
+        // A null interval's parts are zero under the struct's null.
+        let months =
+            Int32Array::from_iter_values(intervals.iter().map(|i| i.map_or(0, |i| i.months)));
+        let days = Int32Array::from_iter_values(intervals.iter().map(|i| i.map_or(0, |i| i.days)));
+        let microseconds =
+            Int64Array::from_iter_values(intervals.iter().map(|i| i.map_or(0, |i| i.microseconds)));
+
+        let validity: Vec<bool> = intervals.iter().map(Option::is_some).collect();
+        let nulls = if validity.iter().all(|valid| *valid) {
+            None
+        } else {
+            Some(NullBuffer::from(BooleanBuffer::from(validity)))
+        };
+
+        Arc::new(StructArray::new(
+            interval_fields(),
+            vec![Arc::new(months), Arc::new(days), Arc::new(microseconds)],
+            nulls,
+        )) as ArrayRef
+    }
+}
 
 #[derive(Debug)]
 pub struct StringDecoder {
@@ -480,18 +509,49 @@ impl_decode_variable_size!(
     i32
 );
 
-/// Decodes a Postgres array column into an Arrow List.
+/// Decodes a Postgres array column into an Arrow List, nested once per
+/// dimension.
 ///
-/// Elements are decoded by the inner decoder one row at a time. The child field
-/// comes from the schema, so a row that is null, empty or holds only null
-/// elements does not change the List's type. A multidimensional array is
-/// flattened into one list.
+/// Postgres sends an array as its dimension lengths followed by every element
+/// in row-major order. The elements go through the inner decoder as one flat
+/// run, and each dimension after the first adds a level of list offsets around
+/// them. The child fields come from the schema, so a row that is null, empty
+/// or holds only null elements does not change the List's type.
 #[derive(Debug)]
 pub struct ArrayDecoder {
     name: String,
-    element_field: FieldRef,
+    /// The column's element field, then the element field of each level of
+    /// list below it. The last is the field of the array's elements.
+    level_fields: Vec<FieldRef>,
     arr: Vec<Option<ArrayRef>>,
     inner: Box<PostgresDecoder>,
+}
+
+impl ArrayDecoder {
+    fn invalid(&self, reason: String) -> ErrorKind {
+        ErrorKind::Decode {
+            reason,
+            name: self.name.clone(),
+        }
+    }
+
+    /// Wraps a row's elements in one level of lists for each dimension after
+    /// the first, so the result holds one item per index of the first.
+    fn nest(&self, elements: ArrayRef, lengths: &[usize]) -> ArrayRef {
+        let mut nested = elements;
+        // The innermost dimension is wrapped first, in the field of its elements.
+        for (length, field) in lengths[1..].iter().zip(&self.level_fields[1..]).rev() {
+            let lists = nested.len() / length;
+            let offsets: Vec<i32> = (0..=lists).map(|list| (list * length) as i32).collect();
+            nested = Arc::new(GenericListArray::new(
+                field.clone(),
+                OffsetBuffer::new(offsets.into()),
+                nested,
+                None,
+            ));
+        }
+        nested
+    }
 }
 
 impl Decoder for ArrayDecoder {
@@ -502,29 +562,53 @@ impl Decoder for ArrayDecoder {
             return Ok(());
         }
 
-        let ndim = buf.consume_into_u32()?;
+        let ndim = buf.consume_into_u32()? as usize;
         let _flags = buf.consume_into_u32()?;
         let _elemtype = buf.consume_into_u32()?;
 
-        let mut dims = vec![];
-        for _ in 0..ndim {
-            let dim = buf.consume_into_u32()?;
-            dims.push(dim);
-            // consume the lbound which we dont need
-            buf.consume_into_u32()?;
+        // An empty array has no dimensions, and so no elements.
+        if ndim == 0 {
+            self.arr
+                .push(Some(new_empty_array(self.level_fields[0].data_type())));
+            return Ok(());
         }
 
-        // An empty array has no dimensions, and so no elements.
-        let nitems = if dims.is_empty() {
-            0
-        } else {
-            dims.iter().product::<u32>() as usize
-        };
+        // The schema fixes the nesting depth, and Arrow cannot hold a row of another.
+        if ndim != self.level_fields.len() {
+            return Err(self.invalid(format!(
+                "a row has an array of {ndim} dimensions but the schema declares {}",
+                self.level_fields.len()
+            )));
+        }
+
+        let mut lengths = Vec::with_capacity(ndim);
+        for _ in 0..ndim {
+            lengths.push(buf.consume_into_u32()? as usize);
+            let lower_bound = buf.consume_into_u32()? as i32;
+
+            // An array such as '[0:2]={1,2,3}' starts at another index, which a list cannot hold.
+            if lower_bound != ARRAY_LOWER_BOUND {
+                return Err(self.invalid(format!(
+                    "an array starts at index {lower_bound} rather than {ARRAY_LOWER_BOUND}"
+                )));
+            }
+        }
+
+        let nitems = lengths.iter().product::<usize>();
+
+        // Postgres sends an empty array with no dimensions, but a zero-length
+        // dimension holds no elements either, and has no lists to nest.
+        if nitems == 0 {
+            self.arr
+                .push(Some(new_empty_array(self.level_fields[0].data_type())));
+            return Ok(());
+        }
 
         for _ in 0..nitems {
             self.inner.decode(buf)?;
         }
-        self.arr.push(Some(self.inner.finish(nitems)));
+        let elements = self.inner.finish(nitems);
+        self.arr.push(Some(self.nest(elements, &lengths)));
 
         Ok(())
     }
@@ -532,7 +616,7 @@ impl Decoder for ArrayDecoder {
     fn finish(&mut self, _column_len: usize) -> ArrayRef {
         let rows = std::mem::take(&mut self.arr);
 
-        let element_type = self.element_field.data_type();
+        let element_field = &self.level_fields[0];
         let mut offsets = vec![0i32];
         let mut validity = Vec::with_capacity(rows.len());
         let mut elements: Vec<ArrayRef> = vec![];
@@ -554,7 +638,7 @@ impl Decoder for ArrayDecoder {
         // concat needs at least one array, and a batch whose rows are all null
         // or empty has none.
         let values = if elements.is_empty() {
-            new_empty_array(element_type)
+            new_empty_array(element_field.data_type())
         } else {
             let element_refs: Vec<&dyn Array> = elements.iter().map(|a| a.as_ref()).collect();
             concat(&element_refs).unwrap()
@@ -567,7 +651,7 @@ impl Decoder for ArrayDecoder {
         };
 
         Arc::new(GenericListArray::new(
-            self.element_field.clone(),
+            element_field.clone(),
             OffsetBuffer::new(offsets.into()),
             values,
             nulls,
@@ -577,6 +661,18 @@ impl Decoder for ArrayDecoder {
     fn name(&self) -> String {
         self.name.to_string()
     }
+}
+
+/// The element field of a list type and of each list nested in it, outermost
+/// first.
+fn list_level_fields(data_type: &DataType) -> Vec<FieldRef> {
+    let mut fields = vec![];
+    let mut level = data_type;
+    while let DataType::List(field) = level {
+        fields.push(field.clone());
+        level = field.data_type();
+    }
+    fields
 }
 
 //
@@ -593,14 +689,14 @@ pub enum PostgresDecoder {
     TimestampTzMicrosecond(TimestampTzMicrosecondDecoder),
     Date32(Date32Decoder),
     Time64Microsecond(Time64MicrosecondDecoder),
-    DurationMicrosecond(DurationMicrosecondDecoder),
+    Interval(IntervalDecoder),
     String(StringDecoder),
     Binary(BinaryDecoder),
     Jsonb(JsonbDecoder),
     List(ArrayDecoder),
 }
 
-pub(crate) fn create_decoders(schema: &PostgresSchema) -> Vec<PostgresDecoder> {
+pub(crate) fn create_decoders(schema: &PostgresSchema) -> Result<Vec<PostgresDecoder>, ErrorKind> {
     schema
         .iter()
         .map(|(name, column)| PostgresDecoder::new(name, column))
@@ -608,8 +704,9 @@ pub(crate) fn create_decoders(schema: &PostgresSchema) -> Vec<PostgresDecoder> {
 }
 
 impl PostgresDecoder {
-    pub fn new(name: &str, column: &Column) -> Self {
-        match column.data_type {
+    /// The decoder for a column, or an error for a type with no decoder.
+    pub fn new(name: &str, column: &Column) -> Result<Self, ErrorKind> {
+        let decoder = match column.data_type {
             PostgresType::Bool => PostgresDecoder::Boolean(BooleanDecoder {
                 name: name.to_string(),
                 arr: vec![],
@@ -659,12 +756,10 @@ impl PostgresDecoder {
                 name: name.to_string(),
                 arr: vec![],
             }),
-            PostgresType::Interval => {
-                PostgresDecoder::DurationMicrosecond(DurationMicrosecondDecoder {
-                    name: name.to_string(),
-                    arr: vec![],
-                })
-            }
+            PostgresType::Interval => PostgresDecoder::Interval(IntervalDecoder {
+                name: name.to_string(),
+                arr: vec![],
+            }),
             PostgresType::Text
             | PostgresType::Char
             | PostgresType::Varchar
@@ -680,20 +775,32 @@ impl PostgresDecoder {
                 name: name.to_string(),
                 arr: vec![],
             }),
-            PostgresType::List((ref element_name, ref element_column)) => {
-                let element_field = match DataType::from(column.data_type.clone()) {
-                    DataType::List(field) => field,
-                    other => unreachable!("a Postgres array maps to an Arrow List, not {other}"),
-                };
+            PostgresType::List(_) => {
+                let level_fields = list_level_fields(&DataType::from(column.data_type.clone()));
+                if level_fields.len() > MAX_ARRAY_DIMENSIONS {
+                    return Err(ErrorKind::InvalidArrayDimensions {
+                        column: name.to_string(),
+                        dimensions: level_fields.len(),
+                        reason: "an array has 1 to 6 dimensions".to_string(),
+                    });
+                }
+                // Every level holds lists until the last, so the schema's array has an element.
+                let element = column.data_type.array_element().unwrap();
+                let element_name = level_fields.last().unwrap().name().clone();
                 PostgresDecoder::List(ArrayDecoder {
                     name: name.to_string(),
-                    element_field,
+                    level_fields,
                     arr: vec![],
-                    inner: Box::new(PostgresDecoder::new(element_name, element_column)),
+                    inner: Box::new(PostgresDecoder::new(&element_name, element)?),
                 })
             }
-            _ => unimplemented!(),
-        }
+            PostgresType::Null => {
+                return Err(ErrorKind::UnsupportedColumnType {
+                    typ: format!("null (column {name})"),
+                })
+            }
+        };
+        Ok(decoder)
     }
 
     pub(crate) fn decode(&mut self, buf: &mut BufferView) -> Result<(), ErrorKind> {
@@ -709,7 +816,7 @@ impl PostgresDecoder {
             PostgresDecoder::TimestampTzMicrosecond(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::Date32(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::Time64Microsecond(ref mut decoder) => decoder.decode(buf),
-            PostgresDecoder::DurationMicrosecond(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Interval(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::String(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::Binary(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::Jsonb(ref mut decoder) => decoder.decode(buf),
@@ -731,7 +838,7 @@ impl PostgresDecoder {
             PostgresDecoder::TimestampTzMicrosecond(ref decoder) => decoder.name(),
             PostgresDecoder::Date32(ref decoder) => decoder.name(),
             PostgresDecoder::Time64Microsecond(ref decoder) => decoder.name(),
-            PostgresDecoder::DurationMicrosecond(ref decoder) => decoder.name(),
+            PostgresDecoder::Interval(ref decoder) => decoder.name(),
             PostgresDecoder::String(ref decoder) => decoder.name(),
             PostgresDecoder::Binary(ref decoder) => decoder.name(),
             PostgresDecoder::Jsonb(ref decoder) => decoder.name(),
@@ -752,7 +859,7 @@ impl PostgresDecoder {
             PostgresDecoder::TimestampTzMicrosecond(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::Date32(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::Time64Microsecond(ref mut decoder) => decoder.finish(column_len),
-            PostgresDecoder::DurationMicrosecond(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Interval(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::String(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::Binary(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::Jsonb(ref mut decoder) => decoder.finish(column_len),

@@ -99,3 +99,56 @@ fn test_invalid_schema_json_is_an_error() {
         assert!(PostgresSchema::from_json(json).is_err(), "{json}");
     }
 }
+
+fn int4_array_schema() -> PostgresSchema {
+    let rows = [
+        catalog_column("id", "pg_catalog", "int4", false),
+        catalog_column("grid", "pg_catalog", "_int4", true),
+    ];
+    PostgresSchema::from_catalog(&rows, "UTC").unwrap()
+}
+
+#[test]
+fn test_array_dimensions_nest_lists_under_one_type_name() {
+    let schema = int4_array_schema()
+        .with_array_dimensions("grid", 3)
+        .unwrap();
+
+    let (_, grid) = &schema.columns[1];
+    assert_eq!(grid.data_type.array_dimensions(), 3);
+    assert!(grid.nullable);
+    // Postgres has one array type per element type, whatever the depth.
+    assert_eq!(grid.data_type.typname().as_deref(), Some("_int4"));
+    assert_eq!(
+        grid.data_type
+            .array_element()
+            .map(|element| &element.data_type),
+        Some(&PostgresType::Int4)
+    );
+}
+
+#[test]
+fn test_array_dimensions_round_trip_through_json() {
+    let schema = int4_array_schema()
+        .with_array_dimensions("grid", 2)
+        .unwrap();
+
+    let json = schema.to_json();
+    let read = PostgresSchema::from_json(&json).unwrap();
+
+    assert!(json.contains(r#""dimensions":2"#));
+    assert_eq!(read.columns, schema.columns);
+}
+
+#[test]
+fn test_invalid_array_dimensions_are_errors() {
+    let schema = int4_array_schema();
+
+    for (column, dimensions) in [("id", 2), ("grid", 0), ("grid", 7), ("missing", 2)] {
+        let result = schema.with_array_dimensions(column, dimensions);
+        assert!(
+            matches!(result, Err(ErrorKind::InvalidArrayDimensions { .. })),
+            "{column} with {dimensions} dimensions gave {result:?}"
+        );
+    }
+}

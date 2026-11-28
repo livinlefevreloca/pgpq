@@ -494,6 +494,13 @@ impl PostgresSchema {
             .map(Into::into)
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
+    /// The same schema with one array column given a number of dimensions.
+    fn with_array_dimensions(&self, column: &str, dimensions: usize) -> PyResult<Self> {
+        pgpq::pg_schema::PostgresSchema::from(self.clone())
+            .with_array_dimensions(column, dimensions)
+            .map(Into::into)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
     fn to_json(&self) -> String {
         pgpq::pg_schema::PostgresSchema::from(self.clone()).to_json()
     }

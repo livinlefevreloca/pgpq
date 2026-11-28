@@ -1,5 +1,6 @@
 use crate::error::ErrorKind;
-use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use crate::interval::{interval_fields, is_interval_struct};
+use arrow_schema::{DataType, Field, IntervalUnit, Schema, SchemaRef, TimeUnit};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -15,6 +16,12 @@ pub const DEFAULT_TIMEZONE: &str = "UTC";
 /// The schema of the catalog's built-in types. Extension and user-defined
 /// types live in other schemas and have no decoder yet.
 const BUILTIN_TYPE_SCHEMA: &str = "pg_catalog";
+
+/// The most dimensions a Postgres array can have, MAXDIM in Postgres's source.
+pub const MAX_ARRAY_DIMENSIONS: usize = 6;
+
+/// Arrow's usual name for a list's element field.
+const LIST_ELEMENT_NAME: &str = "item";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeSize {
@@ -150,14 +157,38 @@ impl PostgresType {
             PostgresType::TimestampTz(_) => "timestamptz",
             PostgresType::Interval => "interval",
             PostgresType::List((_, column)) => {
-                return column
-                    .data_type
-                    .typname()
-                    .map(|element| format!("_{element}"))
+                return match &column.data_type {
+                    // Postgres has one array type per element type, whatever the
+                    // number of dimensions, so a nested list has the name of the
+                    // list inside it.
+                    PostgresType::List(_) => column.data_type.typname(),
+                    element => element.typname().map(|element| format!("_{element}")),
+                };
             }
             PostgresType::Null => return None,
         };
         Some(name.to_string())
+    }
+
+    /// The number of dimensions of an array, the depth of its nested lists, or
+    /// 0 for a type that is not an array.
+    pub fn array_dimensions(&self) -> usize {
+        match self {
+            PostgresType::List((_, column)) => 1 + column.data_type.array_dimensions(),
+            _ => 0,
+        }
+    }
+
+    /// The element column of an array of any number of dimensions, or None for
+    /// a type that is not an array.
+    pub fn array_element(&self) -> Option<&Column> {
+        match self {
+            PostgresType::List((_, column)) => match &column.data_type {
+                PostgresType::List(_) => column.data_type.array_element(),
+                _ => Some(column),
+            },
+            _ => None,
+        }
     }
 
     /// The time zone of a timestamptz, or of the elements of a timestamptz array.
@@ -247,7 +278,7 @@ impl From<PostgresType> for DataType {
             PostgresType::TimestampTz(timezone) => {
                 DataType::Timestamp(TimeUnit::Microsecond, Some(timezone.into()))
             }
-            PostgresType::Interval => DataType::Duration(TimeUnit::Microsecond),
+            PostgresType::Interval => DataType::Struct(interval_fields()),
             PostgresType::List((name, column)) => {
                 let name = name.replace("list_", "");
                 DataType::List(Arc::new(column.to_field(&name)))
@@ -278,7 +309,14 @@ impl TryFrom<DataType> for PostgresType {
                     PostgresType::Timestamp
                 }
             }
-            DataType::Duration(_) => PostgresType::Interval,
+            DataType::Duration(_) | DataType::Interval(IntervalUnit::MonthDayNano) => {
+                PostgresType::Interval
+            }
+            DataType::Struct(ref fields) if is_interval_struct(fields) => PostgresType::Interval,
+            DataType::List(element) | DataType::LargeList(element) => PostgresType::List((
+                element.name().to_string(),
+                Box::new(Column::try_from(element.as_ref())?),
+            )),
             DataType::Null => PostgresType::Null,
             _ => return Err(ErrorKind::UnsupportedArrowType { typ: data_type }),
         };
@@ -309,9 +347,8 @@ impl Column {
     /// after its element with a leading underscore, as in the catalog.
     pub fn from_typname(typname: &str, nullable: bool, timezone: &str) -> Result<Self, ErrorKind> {
         let data_type = match typname.strip_prefix('_') {
-            // Arrow's usual name for a list's element field.
             Some(element) => PostgresType::List((
-                "item".to_string(),
+                LIST_ELEMENT_NAME.to_string(),
                 Box::new(Column::from_typname(element, true, timezone)?),
             )),
             None => PostgresType::from_scalar_typname(typname, timezone).ok_or_else(|| {
@@ -324,6 +361,41 @@ impl Column {
             data_type,
             nullable,
         })
+    }
+
+    /// The same array column with the given number of dimensions, as nested
+    /// lists of its element. The catalog cannot say how many dimensions an
+    /// array column holds, so a schema built from it has one until told
+    /// otherwise.
+    pub fn with_array_dimensions(
+        &self,
+        column: &str,
+        dimensions: usize,
+    ) -> Result<Self, ErrorKind> {
+        let invalid = |reason: &str| ErrorKind::InvalidArrayDimensions {
+            column: column.to_string(),
+            dimensions,
+            reason: reason.to_string(),
+        };
+        let element = self
+            .data_type
+            .array_element()
+            .ok_or_else(|| invalid("the column is not an array"))?;
+        if dimensions == 0 || dimensions > MAX_ARRAY_DIMENSIONS {
+            return Err(invalid("an array has 1 to 6 dimensions"));
+        }
+
+        let mut nested = element.clone();
+        for _ in 0..dimensions {
+            nested = Column {
+                data_type: PostgresType::List((LIST_ELEMENT_NAME.to_string(), Box::new(nested))),
+                // A sub-array is never null. Only the column's own nullability
+                // is set below.
+                nullable: true,
+            };
+        }
+        nested.nullable = self.nullable;
+        Ok(nested)
     }
 
     pub fn from_parts(
@@ -535,9 +607,29 @@ impl PostgresSchema {
         Ok(PostgresSchema { columns })
     }
 
+    /// The same schema with one array column given a number of dimensions.
+    pub fn with_array_dimensions(
+        &self,
+        column: &str,
+        dimensions: usize,
+    ) -> Result<Self, ErrorKind> {
+        let mut columns = self.columns.clone();
+        let (_, target) = columns
+            .iter_mut()
+            .find(|(name, _)| name == column)
+            .ok_or_else(|| ErrorKind::InvalidArrayDimensions {
+                column: column.to_string(),
+                dimensions,
+                reason: "the schema has no such column".to_string(),
+            })?;
+        *target = target.with_array_dimensions(column, dimensions)?;
+        Ok(PostgresSchema { columns })
+    }
+
     /// The schema as JSON: a list of columns, each with its name, its type's
-    /// pg_type.typname, whether it is nullable and, for timestamptz and its
-    /// arrays, its time zone.
+    /// pg_type.typname, whether it is nullable, for timestamptz and its arrays
+    /// its time zone, and for an array of more than one dimension its number
+    /// of dimensions.
     pub fn to_json(&self) -> String {
         let columns: Vec<serde_json::Value> = self
             .columns
@@ -550,6 +642,10 @@ impl PostgresSchema {
                 });
                 if let Some(timezone) = column.data_type.timezone() {
                     entry["timezone"] = serde_json::Value::from(timezone);
+                }
+                let dimensions = column.data_type.array_dimensions();
+                if dimensions > 1 {
+                    entry["dimensions"] = serde_json::Value::from(dimensions);
                 }
                 entry
             })
@@ -576,6 +672,15 @@ impl PostgresSchema {
                     .ok_or_else(|| invalid(format!("nullable must be a boolean in {entry}")))?;
                 let timezone = entry["timezone"].as_str().unwrap_or(DEFAULT_TIMEZONE);
                 let column = Column::from_typname(text("type")?, nullable, timezone)?;
+                let column = match &entry["dimensions"] {
+                    serde_json::Value::Null => column,
+                    dimensions => {
+                        let dimensions = dimensions.as_u64().ok_or_else(|| {
+                            invalid(format!("dimensions must be a whole number in {entry}"))
+                        })?;
+                        column.with_array_dimensions(name, dimensions as usize)?
+                    }
+                };
                 Ok((name.to_string(), column))
             })
             .collect::<Result<Vec<_>, ErrorKind>>()?;

@@ -10,6 +10,7 @@ mod buffer_view;
 pub mod decoders;
 pub mod encoders;
 pub mod error;
+mod interval;
 mod numeric;
 pub mod pg_schema;
 
@@ -219,7 +220,7 @@ impl PostgresBinaryToArrowDecoder {
         if batch_size == 0 {
             return Err(ErrorKind::InvalidBatchSize);
         }
-        let decoders = create_decoders(&schema);
+        let decoders = create_decoders(&schema)?;
         Ok(Self {
             schema,
             decoders,

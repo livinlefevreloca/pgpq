@@ -44,6 +44,12 @@ pub enum ErrorKind {
         pg_type: String,
         data_type: DataType,
     },
+    #[error("Column {column} cannot have {dimensions} array dimensions: {reason}")]
+    InvalidArrayDimensions {
+        column: String,
+        dimensions: usize,
+        reason: String,
+    },
     #[error("Invalid schema JSON: {reason}")]
     InvalidSchemaJson { reason: String },
     #[error("Missing encoder for field {field}")]

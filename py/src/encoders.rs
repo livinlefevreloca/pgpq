@@ -333,6 +333,20 @@ pub struct DurationSecondEncoderBuilder {
     inner: pgpq::encoders::EncoderBuilder,
 }
 impl_passthrough_encoder_builder!(DurationSecondEncoderBuilder);
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug)]
+pub struct IntervalEncoderBuilder {
+    field: Py<PyAny>,
+    inner: pgpq::encoders::EncoderBuilder,
+}
+impl_passthrough_encoder_builder!(IntervalEncoderBuilder);
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug)]
+pub struct IntervalMonthDayNanoEncoderBuilder {
+    field: Py<PyAny>,
+    inner: pgpq::encoders::EncoderBuilder,
+}
+impl_passthrough_encoder_builder!(IntervalMonthDayNanoEncoderBuilder);
 
 #[pyclass(module = "pgpq._pgpq")]
 #[derive(Debug)]
@@ -510,6 +524,8 @@ pub enum EncoderBuilder {
     DurationMicrosecond(DurationMicrosecondEncoderBuilder),
     DurationMillisecond(DurationMillisecondEncoderBuilder),
     DurationSecond(DurationSecondEncoderBuilder),
+    Interval(IntervalEncoderBuilder),
+    IntervalMonthDayNano(IntervalMonthDayNanoEncoderBuilder),
     String(StringEncoderBuilder),
     LargeString(LargeStringEncoderBuilder),
     Binary(BinaryEncoderBuilder),
@@ -563,6 +579,8 @@ impl<'py> FromPyObject<'py> for EncoderBuilder {
         try_extract_encoder!(ob, DurationMicrosecond, DurationMicrosecondEncoderBuilder);
         try_extract_encoder!(ob, DurationMillisecond, DurationMillisecondEncoderBuilder);
         try_extract_encoder!(ob, DurationSecond, DurationSecondEncoderBuilder);
+        try_extract_encoder!(ob, Interval, IntervalEncoderBuilder);
+        try_extract_encoder!(ob, IntervalMonthDayNano, IntervalMonthDayNanoEncoderBuilder);
         try_extract_encoder!(ob, String, StringEncoderBuilder, with_output);
         try_extract_encoder!(ob, LargeString, LargeStringEncoderBuilder, with_output);
         try_extract_encoder!(ob, Binary, BinaryEncoderBuilder);
@@ -597,6 +615,8 @@ impl crate::utils::PythonRepr for EncoderBuilder {
             EncoderBuilder::DurationMicrosecond(inner) => inner.py_repr(py),
             EncoderBuilder::DurationMillisecond(inner) => inner.py_repr(py),
             EncoderBuilder::DurationSecond(inner) => inner.py_repr(py),
+            EncoderBuilder::Interval(inner) => inner.py_repr(py),
+            EncoderBuilder::IntervalMonthDayNano(inner) => inner.py_repr(py),
             EncoderBuilder::String(inner) => inner.py_repr(py),
             EncoderBuilder::LargeString(inner) => inner.py_repr(py),
             EncoderBuilder::Binary(inner) => inner.py_repr(py),
@@ -743,6 +763,18 @@ impl EncoderBuilder {
             }
             pgpq::encoders::EncoderBuilder::DurationSecond(_) => {
                 EncoderBuilder::DurationSecond(DurationSecondEncoderBuilder {
+                    field: field_obj,
+                    inner,
+                })
+            }
+            pgpq::encoders::EncoderBuilder::Interval(_) => {
+                EncoderBuilder::Interval(IntervalEncoderBuilder {
+                    field: field_obj,
+                    inner,
+                })
+            }
+            pgpq::encoders::EncoderBuilder::IntervalMonthDayNano(_) => {
+                EncoderBuilder::IntervalMonthDayNano(IntervalMonthDayNanoEncoderBuilder {
                     field: field_obj,
                     inner,
                 })
@@ -909,6 +941,18 @@ impl From<pgpq::encoders::EncoderBuilder> for EncoderBuilder {
                 DurationSecond,
                 DurationSecondEncoderBuilder
             ),
+            pgpq::encoders::EncoderBuilder::Interval(inner) => {
+                convert_encoder_builder!(py, inner, value, Interval, IntervalEncoderBuilder)
+            }
+            pgpq::encoders::EncoderBuilder::IntervalMonthDayNano(inner) => {
+                convert_encoder_builder!(
+                    py,
+                    inner,
+                    value,
+                    IntervalMonthDayNano,
+                    IntervalMonthDayNanoEncoderBuilder
+                )
+            }
             pgpq::encoders::EncoderBuilder::String(inner) => convert_encoder_builder!(
                 py,
                 inner,
@@ -965,6 +1009,8 @@ impl From<EncoderBuilder> for pgpq::encoders::EncoderBuilder {
             EncoderBuilder::DurationMicrosecond(inner) => inner.inner,
             EncoderBuilder::DurationMillisecond(inner) => inner.inner,
             EncoderBuilder::DurationSecond(inner) => inner.inner,
+            EncoderBuilder::Interval(inner) => inner.inner,
+            EncoderBuilder::IntervalMonthDayNano(inner) => inner.inner,
             EncoderBuilder::String(inner) => inner.inner,
             EncoderBuilder::LargeString(inner) => inner.inner,
             EncoderBuilder::Binary(inner) => inner.inner,
@@ -1003,6 +1049,8 @@ impl<'py> IntoPyObject<'py> for EncoderBuilder {
             EncoderBuilder::DurationMicrosecond(inner) => Ok(inner.into_pyobject(py)?.into_any()),
             EncoderBuilder::DurationMillisecond(inner) => Ok(inner.into_pyobject(py)?.into_any()),
             EncoderBuilder::DurationSecond(inner) => Ok(inner.into_pyobject(py)?.into_any()),
+            EncoderBuilder::Interval(inner) => Ok(inner.into_pyobject(py)?.into_any()),
+            EncoderBuilder::IntervalMonthDayNano(inner) => Ok(inner.into_pyobject(py)?.into_any()),
             EncoderBuilder::String(inner) => Ok(inner.into_pyobject(py)?.into_any()),
             EncoderBuilder::LargeString(inner) => Ok(inner.into_pyobject(py)?.into_any()),
             EncoderBuilder::Binary(inner) => Ok(inner.into_pyobject(py)?.into_any()),
