@@ -73,6 +73,14 @@ class Column:
 
 class PostgresSchema:
     def __init__(self, columns: list[tuple[str, Column]]) -> None: ...
+    @staticmethod
+    def from_catalog(
+        columns: list[tuple[str, str, str, bool]], timezone: str = "UTC"
+    ) -> PostgresSchema: ...
+    def with_array_dimensions(self, column: str, dimensions: int) -> PostgresSchema: ...
+    def to_json(self) -> str: ...
+    @staticmethod
+    def from_json(json: str) -> PostgresSchema: ...
     @property
     def columns(self) -> list[tuple[str, Column]]: ...
 
@@ -204,6 +212,12 @@ class DurationMillisecondEncoderBuilder:
 class DurationSecondEncoderBuilder:
     def __init__(self, field: pyarrow.Field) -> None: ...
 
+class IntervalEncoderBuilder:
+    def __init__(self, field: pyarrow.Field) -> None: ...
+
+class IntervalMonthDayNanoEncoderBuilder:
+    def __init__(self, field: pyarrow.Field) -> None: ...
+
 class StringEncoderBuilder:
     def __init__(self, field: pyarrow.Field) -> None: ...
     @classmethod
@@ -260,6 +274,8 @@ EncoderBuilder = (
     | DurationMicrosecondEncoderBuilder
     | DurationMillisecondEncoderBuilder
     | DurationSecondEncoderBuilder
+    | IntervalEncoderBuilder
+    | IntervalMonthDayNanoEncoderBuilder
     | StringEncoderBuilder
     | LargeStringEncoderBuilder
     | BinaryEncoderBuilder

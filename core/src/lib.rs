@@ -6,10 +6,12 @@ use arrow_schema::{Fields, Schema, SchemaRef};
 use bytes::{Buf, BufMut, BytesMut};
 use error::ErrorKind;
 
+mod array;
 mod buffer_view;
 pub mod decoders;
 pub mod encoders;
 pub mod error;
+mod interval;
 mod numeric;
 pub mod pg_schema;
 
@@ -219,7 +221,7 @@ impl PostgresBinaryToArrowDecoder {
         if batch_size == 0 {
             return Err(ErrorKind::InvalidBatchSize);
         }
-        let decoders = create_decoders(&schema);
+        let decoders = create_decoders(&schema)?;
         Ok(Self {
             schema,
             decoders,

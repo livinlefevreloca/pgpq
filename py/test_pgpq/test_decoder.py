@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import io
 import json
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Iterator, List, Tuple
+from typing import Any, Dict, Iterator, List, Tuple
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -198,8 +199,19 @@ def batch_rows(batches: List[pa.RecordBatch]) -> List[Tuple[Any, ...]]:
             amount = names.index("amount")
             if row[amount] is not None:
                 row[amount] = Decimal(row[amount])
+            wait = names.index("wait")
+            if row[wait] is not None:
+                row[wait] = interval_as_timedelta(row[wait])
             rows.append(tuple(row))
     return rows
+
+
+def interval_as_timedelta(interval: Dict[str, int]) -> timedelta:
+    """psycopg reads an interval as a timedelta, counting a month as 30 days."""
+    return timedelta(
+        days=interval["months"] * 30 + interval["days"],
+        microseconds=interval["microseconds"],
+    )
 
 
 def chunked(data: bytes, size: int) -> Iterator[bytes]:
@@ -374,13 +386,19 @@ NUMERIC_VALUES = [
     None,
 ]
 
+# numeric accepts Infinity and -Infinity from Postgres 14.
+NUMERIC_INFINITY_MIN_SERVER_VERSION = 140000
+
 
 def test_numeric_round_trips_through_postgres(dbconn: Connection) -> None:
     schema = PostgresSchema([("value", Column(True, Numeric()))])
+    values = NUMERIC_VALUES
+    if dbconn.info.server_version < NUMERIC_INFINITY_MIN_SERVER_VERSION:
+        values = [v for v in values if v not in ("Infinity", "-Infinity")]
     try:
         with dbconn.cursor() as cursor:
             cursor.execute("CREATE TEMP TABLE numeric_source (id int, value numeric)")
-            for i, value in enumerate(NUMERIC_VALUES):
+            for i, value in enumerate(values):
                 cursor.execute(
                     "INSERT INTO numeric_source VALUES (%s, %s::numeric)", (i, value)
                 )

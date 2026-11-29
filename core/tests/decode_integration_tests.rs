@@ -1,5 +1,7 @@
 use arrow::compute::cast;
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::cast::AsArray;
+use arrow_array::types::DurationMicrosecondType;
+use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, ListArray, RecordBatch, StructArray};
 use arrow_ipc::reader::FileReader;
 use arrow_schema::{DataType, Field, Schema};
 use pgpq::error::ErrorKind;
@@ -38,9 +40,10 @@ fn with_pg_metadata(batch: &RecordBatch, schema: &PostgresSchema) -> RecordBatch
         .zip(schema.iter())
     {
         let decoded = pg_column.to_field(name);
+        let column = durations_as_intervals(column, decoded.data_type());
         // A list's element field carries its own type, so the list's data type
         // changes too, and the column is cast to it.
-        let data_type = match (field.data_type(), decoded.data_type()) {
+        let data_type = match (column.data_type(), decoded.data_type()) {
             (DataType::List(element), DataType::List(decoded_element)) => DataType::List(Arc::new(
                 element
                     .as_ref()
@@ -49,7 +52,7 @@ fn with_pg_metadata(batch: &RecordBatch, schema: &PostgresSchema) -> RecordBatch
             )),
             (data_type, _) => data_type.clone(),
         };
-        columns.push(cast(column, &data_type).unwrap());
+        columns.push(cast(&column, &data_type).unwrap());
         fields.push(
             field
                 .as_ref()
@@ -59,6 +62,39 @@ fn with_pg_metadata(batch: &RecordBatch, schema: &PostgresSchema) -> RecordBatch
         );
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+}
+
+/// The fixtures hold intervals as microsecond durations, the type the encoder
+/// tests read. The decoder produces a struct of months, days and microseconds,
+/// and a duration is that struct with no months or days.
+fn durations_as_intervals(column: &ArrayRef, decoded: &DataType) -> ArrayRef {
+    match (column.data_type(), decoded) {
+        (DataType::Duration(_), DataType::Struct(fields)) => {
+            let durations = column.as_primitive::<DurationMicrosecondType>();
+            let zeros = Arc::new(Int32Array::from(vec![0; durations.len()]));
+            let microseconds = Arc::new(Int64Array::from(durations.values().to_vec()));
+            Arc::new(StructArray::new(
+                fields.clone(),
+                vec![zeros.clone(), zeros, microseconds],
+                durations.nulls().cloned(),
+            ))
+        }
+        (DataType::List(element), DataType::List(decoded_element)) => {
+            let list = column.as_list::<i32>();
+            let values = durations_as_intervals(list.values(), decoded_element.data_type());
+            let element = element
+                .as_ref()
+                .clone()
+                .with_data_type(values.data_type().clone());
+            Arc::new(ListArray::new(
+                Arc::new(element),
+                list.offsets().clone(),
+                values,
+                list.nulls().cloned(),
+            ))
+        }
+        _ => column.clone(),
+    }
 }
 
 fn run_test_case(case: &str, timezone: String) -> Result<(), ErrorKind> {

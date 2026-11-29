@@ -248,6 +248,8 @@ fn _pgpq(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::encoders::DurationMicrosecondEncoderBuilder>()?;
     m.add_class::<crate::encoders::DurationMillisecondEncoderBuilder>()?;
     m.add_class::<crate::encoders::DurationSecondEncoderBuilder>()?;
+    m.add_class::<crate::encoders::IntervalEncoderBuilder>()?;
+    m.add_class::<crate::encoders::IntervalMonthDayNanoEncoderBuilder>()?;
     m.add_class::<crate::encoders::StringEncoderBuilder>()?;
     m.add_class::<crate::encoders::LargeStringEncoderBuilder>()?;
     m.add_class::<crate::encoders::BinaryEncoderBuilder>()?;

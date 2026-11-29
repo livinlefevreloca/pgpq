@@ -1,14 +1,21 @@
 #![allow(clippy::redundant_closure_call)]
 
-use arrow_array::{self, Array, ArrowNativeTypeOp, OffsetSizeTrait};
-use arrow_schema::{DataType, Field, TimeUnit};
+use arrow_array::cast::AsArray;
+use arrow_array::{self, Array, ArrayRef, ArrowNativeTypeOp, GenericListArray, OffsetSizeTrait};
+use arrow_schema::{DataType, Field, IntervalUnit, TimeUnit};
 use bytes::{BufMut, BytesMut};
 use enum_dispatch::enum_dispatch;
 use std::{any::type_name, convert::identity, sync::Arc};
 
+use crate::array::{ArrayHeader, ArrayShape, ListLevels};
 use crate::error::ErrorKind;
+use crate::interval::{
+    is_interval_struct, PgInterval, DAYS_FIELD, INTERVAL_SIZE, MICROSECONDS_FIELD, MONTHS_FIELD,
+};
 use crate::numeric::string_to_numeric;
-use crate::pg_schema::{Column, PostgresType, TypeSize, PG_TYPE_METADATA_KEY};
+use crate::pg_schema::{
+    Column, PostgresType, TypeSize, MAX_ARRAY_DIMENSIONS, PG_TYPE_METADATA_KEY,
+};
 
 #[inline]
 pub(crate) fn downcast_checked<'a, T: 'static>(
@@ -55,6 +62,8 @@ pub enum Encoder<'a> {
     DurationMicrosecond(DurationMicrosecondEncoder<'a>),
     DurationMillisecond(DurationMillisecondEncoder<'a>),
     DurationSecond(DurationSecondEncoder<'a>),
+    IntervalMonthDayNano(IntervalMonthDayNanoEncoder<'a>),
+    Interval(IntervalEncoder<'a>),
     Binary(BinaryEncoder<'a>),
     LargeBinary(LargeBinaryEncoder<'a>),
     String(StringEncoder<'a>),
@@ -242,11 +251,33 @@ pub(crate) const PG_BASE_TIMESTAMP_OFFSET_US: i64 = 946_684_800_000_000; // micr
 const PG_BASE_TIMESTAMP_OFFSET_MS: i64 = 946_684_800_000; // milliseconds between 2000-01-01 at midnight (Postgres's epoch) and 1970-01-01 (Arrow's / UNIX epoch)
 const PG_BASE_TIMESTAMP_OFFSET_S: i64 = 946_684_800; // seconds between 2000-01-01 at midnight (Postgres's epoch) and 1970-01-01 (Arrow's / UNIX epoch)
 
+/// Postgres stores timestamp 'infinity' and '-infinity' as the largest and
+/// smallest i64. Arrow has no infinite timestamp, so the decoder keeps these
+/// two values unchanged rather than moving them to Arrow's epoch, and the
+/// encoder writes them back as the infinities, whatever the Arrow time unit.
+pub(crate) const TIMESTAMP_INFINITY: i64 = i64::MAX;
+pub(crate) const TIMESTAMP_NEG_INFINITY: i64 = i64::MIN;
+
+/// Date 'infinity' and '-infinity', the largest and smallest i32, kept the
+/// same way as the timestamp infinities.
+pub(crate) const DATE_INFINITY: i32 = i32::MAX;
+pub(crate) const DATE_NEG_INFINITY: i32 = i32::MIN;
+
+/// Whether an Arrow timestamp, in any unit, stands for a Postgres infinity.
+#[inline(always)]
+fn is_infinite_timestamp(timestamp: i64) -> bool {
+    timestamp == TIMESTAMP_INFINITY || timestamp == TIMESTAMP_NEG_INFINITY
+}
+
 #[inline(always)]
 fn convert_arrow_timestamp_microseconds_to_pg_timestamp(
     _field: &str,
     timestamp_us: i64,
 ) -> Result<i64, ErrorKind> {
+    if is_infinite_timestamp(timestamp_us) {
+        return Ok(timestamp_us);
+    }
+
     // adjust the timestamp from microseconds since 1970-01-01 to microseconds since 2000-01-01 checking for overflows and underflow
     timestamp_us
         .checked_sub(PG_BASE_TIMESTAMP_OFFSET_US)
@@ -261,6 +292,10 @@ fn convert_arrow_timestamp_milliseconds_to_pg_timestamp(
     _field: &str,
     timestamp_ms: i64,
 ) -> Result<i64, ErrorKind> {
+    if is_infinite_timestamp(timestamp_ms) {
+        return Ok(timestamp_ms);
+    }
+
     let timestamp_ms = timestamp_ms.checked_sub(PG_BASE_TIMESTAMP_OFFSET_MS).ok_or_else(|| ErrorKind::Encode {
         reason: "Underflow converting milliseconds since 1970-01-01 (Arrow) to microseconds since 2000-01-01 (Postgres)".to_string(),
     })?;
@@ -277,6 +312,10 @@ fn convert_arrow_timestamp_seconds_to_pg_timestamp(
     _field: &str,
     timestamp_s: i64,
 ) -> Result<i64, ErrorKind> {
+    if is_infinite_timestamp(timestamp_s) {
+        return Ok(timestamp_s);
+    }
+
     let timestamp_s = timestamp_s.checked_sub(PG_BASE_TIMESTAMP_OFFSET_S).ok_or_else(|| ErrorKind::Encode {
         reason: "Underflow converting seconds since 1970-01-01 (Arrow) to microseconds since 2000-01-01 (Postgres)".to_string(),
     })?;
@@ -328,6 +367,10 @@ pub(crate) const PG_BASE_DATE_OFFSET: i32 = 10_957; // Number of days between Po
 
 #[inline(always)]
 fn convert_arrow_date32_to_postgres_date(_field: &str, date: i32) -> Result<i32, ErrorKind> {
+    if date == DATE_INFINITY || date == DATE_NEG_INFINITY {
+        return Ok(date);
+    }
+
     // adjust the date from days since 1970-01-01 to days since 2000-01-01 checking for overflows and underflow
     date.checked_sub(PG_BASE_DATE_OFFSET).ok_or_else(|| ErrorKind::Encode {
         reason: "Underflow converting days since 1970-01-01 (Arrow) to days since 2000-01-01 (Postgres)".to_string(),
@@ -411,9 +454,7 @@ const NUM_US_PER_S: i64 = 1_000_000;
 
 #[inline]
 fn write_duration(buf: &mut BytesMut, duration_us: i64) {
-    buf.put_i64(duration_us);
-    buf.put_i32(0); // days
-    buf.put_i32(0); // months
+    PgInterval::from_microseconds(duration_us).encode(buf);
 }
 
 #[derive(Debug)]
@@ -448,6 +489,51 @@ impl_encode_fallible!(
     }),
     write_duration
 );
+
+#[derive(Debug)]
+pub struct IntervalMonthDayNanoEncoder<'a> {
+    arr: &'a arrow_array::IntervalMonthDayNanoArray,
+    field: String,
+}
+
+impl_encode_fallible!(
+    IntervalMonthDayNanoEncoder,
+    INTERVAL_SIZE,
+    |_: &str, v| PgInterval::from_arrow(v),
+    |buf: &mut BytesMut, interval: PgInterval| interval.encode(buf)
+);
+
+/// Encodes the struct of months, days and microseconds an interval decodes to.
+#[derive(Debug)]
+pub struct IntervalEncoder<'a> {
+    arr: &'a arrow_array::StructArray,
+    months: &'a arrow_array::Int32Array,
+    days: &'a arrow_array::Int32Array,
+    microseconds: &'a arrow_array::Int64Array,
+}
+
+impl<'a> Encode for IntervalEncoder<'a> {
+    fn encode(&self, row: usize, buf: &mut BytesMut) -> Result<(), ErrorKind> {
+        if self.arr.is_null(row) {
+            buf.put_i32(-1);
+            return Ok(());
+        }
+
+        buf.put_i32(INTERVAL_SIZE as i32);
+        PgInterval {
+            microseconds: self.microseconds.value(row),
+            days: self.days.value(row),
+            months: self.months.value(row),
+        }
+        .encode(buf);
+        Ok(())
+    }
+    fn size_hint(&self) -> Result<usize, ErrorKind> {
+        let null_count = self.arr.null_count();
+        let item_count = self.arr.len();
+        Ok((item_count - null_count) * INTERVAL_SIZE + item_count)
+    }
+}
 
 #[derive(Debug)]
 pub struct GenericBinaryEncoder<'a, T: OffsetSizeTrait> {
@@ -540,7 +626,9 @@ type LargeStringEncoder<'a> = GenericStringEncoder<'a, i64>;
 pub struct GenericListEncoder<'a, T: OffsetSizeTrait> {
     arr: &'a arrow_array::GenericListArray<T>,
     field: String,
+    /// The encoder of the array's elements, below every level of nesting.
     inner_encoder_builder: Arc<EncoderBuilder>,
+    levels: ListLevels,
 }
 
 impl<'a, T: OffsetSizeTrait> Encode for GenericListEncoder<'a, T> {
@@ -548,21 +636,20 @@ impl<'a, T: OffsetSizeTrait> Encode for GenericListEncoder<'a, T> {
         if self.arr.is_null(row) {
             buf.put_i32(-1);
         } else {
-            let val = self.arr.value(row);
-            let inner_encoder = self.inner_encoder_builder.try_new(&val)?;
+            let value = ArrayValue::from_list(self.arr.value(row), &self.levels, &self.field)?;
+            let elements = &value.elements;
+            let inner_encoder = self.inner_encoder_builder.try_new(elements)?;
 
             let base_idx = buf.len();
             buf.put_i32(0); // the total number of bytes this element takes up, insert later
-            buf.put_i32(1); // num dimensions, we only support 1
-            buf.put_i32((val.null_count() != 0) as i32); // nulls flag, true if any item is null
-            let inner_tp_oid = self.inner_encoder_builder.schema().data_type.oid().unwrap();
-            buf.put_i32(inner_tp_oid as i32);
-            // put the dimension length
-            buf.put_i32(val.len() as i32);
-            // put the dimension lower bound, always 1
-            buf.put_i32(1);
+            let header = ArrayHeader {
+                shape: value.shape,
+                has_nulls: elements.null_count() != 0,
+                element_oid: self.inner_encoder_builder.schema().data_type.oid().unwrap(),
+            };
+            header.encode(buf, &self.field)?;
 
-            for inner_row in 0..val.len() {
+            for inner_row in 0..elements.len() {
                 inner_encoder.encode(inner_row, buf)?;
             }
 
@@ -579,14 +666,110 @@ impl<'a, T: OffsetSizeTrait> Encode for GenericListEncoder<'a, T> {
         let mut total = 0;
         for row in 0..self.arr.len() {
             if !self.arr.is_null(row) {
-                let val = self.arr.value(row);
-                let inner_encoder = self.inner_encoder_builder.try_new(&val)?;
+                let value = ArrayValue::from_list(self.arr.value(row), &self.levels, &self.field)?;
+                let inner_encoder = self.inner_encoder_builder.try_new(&value.elements)?;
                 let size = inner_encoder.size_hint()?;
                 total += size;
             }
         }
         Ok(total)
     }
+}
+
+/// One array value of a list column: its shape, and its elements in
+/// row-major order, the order Postgres writes them in.
+struct ArrayValue {
+    shape: ArrayShape,
+    elements: ArrayRef,
+}
+
+impl ArrayValue {
+    /// The array in one row of a list column, with a dimension per level.
+    ///
+    /// Postgres arrays are rectangular, so the lists at one depth must all
+    /// have the same length, and none of the lists below the top may be null.
+    fn from_list(value: ArrayRef, levels: &ListLevels, field: &str) -> Result<Self, ErrorKind> {
+        let mut lengths = vec![value.len()];
+        let mut level = value;
+        for _ in levels.inner() {
+            // A null list inside an array, such as [[1, 2], null], has no Postgres form.
+            if level.null_count() > 0 {
+                return Err(ErrorKind::Encode {
+                    reason: format!("field {field} has a null list inside an array"),
+                });
+            }
+
+            let sublists = match level.data_type() {
+                DataType::List(_) => Sublists::of(level.as_list::<i32>()),
+                DataType::LargeList(_) => Sublists::of(level.as_list::<i64>()),
+                other => return Err(ErrorKind::mismatched_column_type(field, "a list", other)),
+            };
+
+            // A ragged array, such as [[1, 2], [3]], has no Postgres form.
+            let length = sublists.common_length().ok_or_else(|| ErrorKind::Encode {
+                reason: format!(
+                    "field {field} has lists of different lengths at one depth of an array"
+                ),
+            })?;
+
+            lengths.push(length);
+            level = sublists.values;
+        }
+        Ok(Self {
+            shape: ArrayShape::new(lengths),
+            elements: level,
+        })
+    }
+}
+
+/// The lists of a list array, and the values they cover.
+struct Sublists {
+    lengths: Vec<usize>,
+    values: ArrayRef,
+}
+
+impl Sublists {
+    fn of<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> Self {
+        let offsets = list.value_offsets();
+        let lengths = offsets
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).as_usize())
+            .collect();
+        // A sliced list array's offsets need not start at 0.
+        let start = offsets[0].as_usize();
+        let end = offsets[offsets.len() - 1].as_usize();
+        Self {
+            lengths,
+            values: list.values().slice(start, end - start),
+        }
+    }
+
+    /// The length every list has, or None when the lengths differ. No lists
+    /// share a length of 0.
+    fn common_length(&self) -> Option<usize> {
+        let length = self.lengths.first().copied().unwrap_or(0);
+        self.lengths
+            .iter()
+            .all(|sublist| *sublist == length)
+            .then_some(length)
+    }
+}
+
+/// The levels of a list field from its item field down, checked against
+/// Postgres's limit on dimensions.
+fn list_levels(field: &Field, items: &Arc<Field>) -> Result<ListLevels, ErrorKind> {
+    let levels = ListLevels::below(items.clone());
+
+    // Postgres rejects an array of more dimensions than this.
+    if levels.dimensions() > MAX_ARRAY_DIMENSIONS {
+        return Err(ErrorKind::type_unsupported(
+            field.name(),
+            field.data_type(),
+            "a Postgres array has at most 6 dimensions",
+        ));
+    }
+
+    Ok(levels)
 }
 
 type ListEncoder<'a> = GenericListEncoder<'a, i32>;
@@ -981,6 +1164,70 @@ impl_encoder_builder_stateless_with_field!(
 );
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct IntervalMonthDayNanoEncoderBuilder {
+    field: Arc<Field>,
+}
+impl_encoder_builder_stateless_with_field!(
+    IntervalMonthDayNanoEncoderBuilder,
+    Encoder::IntervalMonthDayNano,
+    IntervalMonthDayNanoEncoder,
+    |_: &Field| PostgresType::Interval,
+    |dt: &DataType| matches!(dt, DataType::Interval(IntervalUnit::MonthDayNano))
+);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntervalEncoderBuilder {
+    field: Arc<Field>,
+}
+
+impl IntervalEncoderBuilder {
+    pub fn new(field: Arc<Field>) -> Result<Self, ErrorKind> {
+        match field.data_type() {
+            DataType::Struct(fields) if is_interval_struct(fields) => Ok(Self { field }),
+            other => Err(ErrorKind::FieldTypeNotSupported {
+                encoder: "IntervalEncoderBuilder".to_string(),
+                tp: other.clone(),
+                field: field.name().clone(),
+            }),
+        }
+    }
+
+    /// One of the interval struct's parts, by name.
+    fn part<'a, T: 'static>(
+        arr: &'a arrow_array::StructArray,
+        part: &str,
+        field: &str,
+    ) -> Result<&'a T, ErrorKind> {
+        let column = arr.column_by_name(part).ok_or_else(|| {
+            ErrorKind::mismatched_column_type(field, "an interval struct", arr.data_type())
+        })?;
+        downcast_checked(column.as_ref(), field)
+    }
+}
+
+impl BuildEncoder for IntervalEncoderBuilder {
+    fn try_new<'a, 'b: 'a>(&'b self, arr: &'a dyn Array) -> Result<Encoder<'a>, ErrorKind> {
+        let field = self.field.name();
+        let arr: &arrow_array::StructArray = downcast_checked(arr, field)?;
+        Ok(Encoder::Interval(IntervalEncoder {
+            arr,
+            months: Self::part(arr, MONTHS_FIELD, field)?,
+            days: Self::part(arr, DAYS_FIELD, field)?,
+            microseconds: Self::part(arr, MICROSECONDS_FIELD, field)?,
+        }))
+    }
+    fn schema(&self) -> Column {
+        Column {
+            data_type: PostgresType::Interval,
+            nullable: self.field.is_nullable(),
+        }
+    }
+    fn field(&self) -> Arc<Field> {
+        self.field.clone()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 enum StringOutputType {
     Text,
     Char,
@@ -1142,29 +1389,39 @@ macro_rules! impl_list_encoder_builder {
     ($struct_name:ident, $enum_name:expr, $encoder_name:ident) => {
         impl $struct_name {
             pub fn new(field: Arc<Field>) -> Result<Self, ErrorKind> {
-                match &field.data_type() {
-                    DataType::List(inner) => {
-                        let inner_encoder_builder = EncoderBuilder::try_new(inner.clone())?;
-                        Ok(Self {
-                            field,
-                            inner_encoder_builder: Arc::new(inner_encoder_builder),
-                        })
-                    }
+                let levels = list_levels(&field, &Self::items(&field)?)?;
+                let inner_encoder_builder = EncoderBuilder::try_new(levels.element().clone())?;
+                Ok(Self {
+                    field,
+                    inner_encoder_builder: Arc::new(inner_encoder_builder),
+                    levels,
+                })
+            }
+            /// A builder that encodes the array's elements, below every level
+            /// of nesting, with the given builder.
+            pub fn new_with_inner(
+                field: Arc<Field>,
+                inner_encoder_builder: EncoderBuilder,
+            ) -> Result<Self, ErrorKind> {
+                let levels = list_levels(&field, &Self::items(&field)?)?;
+                Ok(Self {
+                    field,
+                    inner_encoder_builder: Arc::new(inner_encoder_builder),
+                    levels,
+                })
+            }
+            /// The field of the items of a list field's outermost list.
+            fn items(field: &Field) -> Result<Arc<Field>, ErrorKind> {
+                match field.data_type() {
+                    DataType::List(element)
+                    | DataType::LargeList(element)
+                    | DataType::FixedSizeList(element, _) => Ok(element.clone()),
                     _ => Err(ErrorKind::type_unsupported(
                         &field.name(),
                         field.data_type(),
                         format!("{:?} is not a list type", field.data_type()).as_str(),
                     )),
                 }
-            }
-            pub fn new_with_inner(
-                field: Arc<Field>,
-                inner_encoder_builder: EncoderBuilder,
-            ) -> Result<Self, ErrorKind> {
-                Ok(Self {
-                    field,
-                    inner_encoder_builder: Arc::new(inner_encoder_builder),
-                })
             }
         }
         impl BuildEncoder for $struct_name {
@@ -1176,16 +1433,19 @@ macro_rules! impl_list_encoder_builder {
                     arr,
                     field,
                     inner_encoder_builder,
+                    levels: self.levels.clone(),
                 }))
             }
             fn schema(&self) -> Column {
-                Column {
-                    data_type: PostgresType::List((
-                        "".to_string(),
-                        Box::new(self.inner_encoder_builder.schema().clone()),
-                    )),
-                    nullable: self.field.is_nullable(),
+                let mut column = self.inner_encoder_builder.schema();
+                for _ in 0..self.levels.dimensions() {
+                    column = Column {
+                        data_type: PostgresType::List(("".to_string(), Box::new(column))),
+                        nullable: true,
+                    };
                 }
+                column.nullable = self.field.is_nullable();
+                column
             }
             fn field(&self) -> Arc<Field> {
                 self.field.clone()
@@ -1204,6 +1464,7 @@ macro_rules! impl_list_encoder_builder {
 pub struct ListEncoderBuilder {
     field: Arc<Field>,
     inner_encoder_builder: Arc<EncoderBuilder>,
+    levels: ListLevels,
 }
 
 impl_list_encoder_builder!(ListEncoderBuilder, Encoder::List, ListEncoder);
@@ -1212,6 +1473,7 @@ impl_list_encoder_builder!(ListEncoderBuilder, Encoder::List, ListEncoder);
 pub struct LargeListEncoderBuilder {
     field: Arc<Field>,
     inner_encoder_builder: Arc<EncoderBuilder>,
+    levels: ListLevels,
 }
 impl_list_encoder_builder!(
     LargeListEncoderBuilder,
@@ -1243,6 +1505,8 @@ pub enum EncoderBuilder {
     DurationMicrosecond(DurationMicrosecondEncoderBuilder),
     DurationMillisecond(DurationMillisecondEncoderBuilder),
     DurationSecond(DurationSecondEncoderBuilder),
+    IntervalMonthDayNano(IntervalMonthDayNanoEncoderBuilder),
+    Interval(IntervalEncoderBuilder),
     String(StringEncoderBuilder),
     LargeString(LargeStringEncoderBuilder),
     Binary(BinaryEncoderBuilder),
@@ -1351,6 +1615,12 @@ impl EncoderBuilder {
                 }
                 TimeUnit::Second => Self::DurationSecond(DurationSecondEncoderBuilder { field }),
             },
+            DataType::Interval(IntervalUnit::MonthDayNano) => {
+                Self::IntervalMonthDayNano(IntervalMonthDayNanoEncoderBuilder { field })
+            }
+            DataType::Struct(fields) if is_interval_struct(fields) => {
+                Self::Interval(IntervalEncoderBuilder { field })
+            }
             DataType::Utf8 => Self::String(StringEncoderBuilder {
                 field,
                 output: string_output,
@@ -1363,38 +1633,20 @@ impl EncoderBuilder {
             DataType::LargeBinary | DataType::FixedSizeBinary(_) => {
                 Self::LargeBinary(LargeBinaryEncoderBuilder { field })
             }
-            DataType::List(inner) => {
-                if matches!(
-                    inner.data_type(),
-                    DataType::List(_) | DataType::LargeList(_)
-                ) {
-                    return Err(ErrorKind::type_unsupported(
-                        field.name(),
-                        data_type,
-                        "nested lists are not supported",
-                    ));
-                }
-                let inner = Self::try_new(inner.clone())?;
+            DataType::List(items) => {
+                let levels = list_levels(&field, items)?;
                 Self::List(ListEncoderBuilder {
+                    inner_encoder_builder: Arc::new(Self::try_new(levels.element().clone())?),
                     field,
-                    inner_encoder_builder: Arc::new(inner),
+                    levels,
                 })
             }
-            DataType::LargeList(inner) | DataType::FixedSizeList(inner, _) => {
-                if matches!(
-                    inner.data_type(),
-                    DataType::List(_) | DataType::LargeList(_)
-                ) {
-                    return Err(ErrorKind::type_unsupported(
-                        field.name(),
-                        data_type,
-                        "nested lists are not supported",
-                    ));
-                }
-                let inner = Self::try_new(inner.clone())?;
+            DataType::LargeList(items) | DataType::FixedSizeList(items, _) => {
+                let levels = list_levels(&field, items)?;
                 Self::LargeList(LargeListEncoderBuilder {
+                    inner_encoder_builder: Arc::new(Self::try_new(levels.element().clone())?),
                     field,
-                    inner_encoder_builder: Arc::new(inner),
+                    levels,
                 })
             }
             _ => {
