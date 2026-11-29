@@ -11,6 +11,7 @@ use arrow_schema::{DataType, Field, Fields};
 use bytes::{Buf, BufMut, BytesMut};
 
 use crate::error::ErrorKind;
+use crate::struct_fields::fields_match;
 
 /// The size of a binary interval: microseconds (8 bytes), days (4), months (4).
 pub(crate) const INTERVAL_SIZE: usize = 16;
@@ -31,13 +32,9 @@ pub(crate) fn interval_fields() -> Fields {
     ])
 }
 
-/// Whether a struct's fields are an interval's parts, by name and type.
+/// Whether a struct's fields are an interval's parts.
 pub(crate) fn is_interval_struct(fields: &Fields) -> bool {
-    let expected = interval_fields();
-    fields.len() == expected.len()
-        && fields.iter().zip(expected.iter()).all(|(field, part)| {
-            field.name() == part.name() && field.data_type() == part.data_type()
-        })
+    fields_match(fields, &interval_fields())
 }
 
 /// An interval as Postgres stores it.

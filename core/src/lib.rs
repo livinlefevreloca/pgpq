@@ -8,14 +8,18 @@ use error::ErrorKind;
 
 mod array;
 mod buffer_view;
-pub mod decoders;
+pub(crate) mod decoders;
 pub mod encoders;
 pub mod error;
+mod inet;
 mod interval;
 mod numeric;
 pub mod pg_schema;
+mod struct_fields;
+mod tid;
+mod timetz;
 
-use crate::buffer_view::BufferView;
+use crate::buffer_view::{BufferView, NULL_FIELD_LENGTH};
 use crate::decoders::{create_decoders, PostgresDecoder};
 use crate::encoders::{BuildEncoder, Encode, EncoderBuilder};
 use crate::pg_schema::PostgresSchema;
@@ -37,9 +41,6 @@ const FIELD_LEN_LEN: usize = std::mem::size_of::<i32>();
 
 /// A field count of -1 marks the end of the stream.
 const TRAILER_FIELD_COUNT: i16 = -1;
-
-/// A field length of -1 marks a null value.
-const NULL_FIELD_LEN: i32 = -1;
 
 #[derive(Debug, PartialEq)]
 enum EncoderState {
@@ -459,7 +460,7 @@ fn row_extent(buf: &[u8], expected_fields: usize) -> Result<RowExtent, ErrorKind
         let field_len = i32::from_be_bytes(buf[pos..pos + FIELD_LEN_LEN].try_into().unwrap());
         pos += FIELD_LEN_LEN;
 
-        if field_len == NULL_FIELD_LEN {
+        if field_len == NULL_FIELD_LENGTH {
             continue;
         }
 

@@ -1,7 +1,7 @@
 //! Schemas built from catalog rows and from JSON.
 
 use pgpq::error::ErrorKind;
-use pgpq::pg_schema::{CatalogColumn, Column, PostgresSchema, PostgresType};
+use pgpq::pg_schema::{CatalogColumn, Column, OidKind, PostgresSchema, PostgresType};
 
 fn catalog_column(name: &str, type_schema: &str, typname: &str, nullable: bool) -> CatalogColumn {
     CatalogColumn {
@@ -56,8 +56,8 @@ fn test_schema_from_catalog_rows() {
 fn test_catalog_types_without_a_decoder_name_the_column() {
     let cases = [
         catalog_column("embedding", "public", "vector", true),
-        catalog_column("addr", "pg_catalog", "inet", true),
-        catalog_column("addrs", "pg_catalog", "_inet", true),
+        catalog_column("location", "pg_catalog", "point", true),
+        catalog_column("locations", "pg_catalog", "_point", true),
     ];
     for row in cases {
         let error = PostgresSchema::from_catalog(std::slice::from_ref(&row), "UTC").unwrap_err();
@@ -150,5 +150,14 @@ fn test_invalid_array_dimensions_are_errors() {
             matches!(result, Err(ErrorKind::InvalidArrayDimensions { .. })),
             "{column} with {dimensions} dimensions gave {result:?}"
         );
+    }
+}
+
+#[test]
+fn test_every_oid_kind_reads_back_from_its_typname() {
+    for kind in OidKind::ALL {
+        let column = Column::from_typname(kind.typname(), true, "UTC").unwrap();
+        assert_eq!(column.data_type, PostgresType::Oid(kind));
+        assert_eq!(column.data_type.oid(), Some(kind.oid()));
     }
 }

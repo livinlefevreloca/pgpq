@@ -1,5 +1,8 @@
 use crate::error::ErrorKind;
+use crate::inet::{inet_fields, is_inet_struct};
 use crate::interval::{interval_fields, is_interval_struct};
+use crate::tid::{is_tid_struct, tid_fields};
+use crate::timetz::{is_timetz_struct, timetz_fields};
 use arrow_schema::{DataType, Field, IntervalUnit, Schema, SchemaRef, TimeUnit};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,6 +23,11 @@ const BUILTIN_TYPE_SCHEMA: &str = "pg_catalog";
 /// The most dimensions a Postgres array can have, MAXDIM in Postgres's source.
 pub const MAX_ARRAY_DIMENSIONS: usize = 6;
 
+/// The byte widths of the fixed-size binary types.
+pub(crate) const UUID_SIZE: i32 = 16;
+pub(crate) const MACADDR_SIZE: i32 = 6;
+pub(crate) const MACADDR8_SIZE: i32 = 8;
+
 /// Arrow's usual name for a list's element field.
 const LIST_ELEMENT_NAME: &str = "item";
 
@@ -27,6 +35,90 @@ const LIST_ELEMENT_NAME: &str = "item";
 pub enum TypeSize {
     Fixed(usize),
     Variable,
+}
+
+/// The built-in types stored as a 4-byte unsigned integer: object
+/// identifiers, transaction and command ids, and the reg* types, which are
+/// oids that print as the name of the object they point to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OidKind {
+    Oid,
+    Xid,
+    Cid,
+    RegClass,
+    RegCollation,
+    RegConfig,
+    RegDictionary,
+    RegNamespace,
+    RegOper,
+    RegOperator,
+    RegProc,
+    RegProcedure,
+    RegRole,
+    RegType,
+}
+
+impl OidKind {
+    pub const ALL: [OidKind; 14] = [
+        OidKind::Oid,
+        OidKind::Xid,
+        OidKind::Cid,
+        OidKind::RegClass,
+        OidKind::RegCollation,
+        OidKind::RegConfig,
+        OidKind::RegDictionary,
+        OidKind::RegNamespace,
+        OidKind::RegOper,
+        OidKind::RegOperator,
+        OidKind::RegProc,
+        OidKind::RegProcedure,
+        OidKind::RegRole,
+        OidKind::RegType,
+    ];
+
+    /// The type's name in pg_type.typname.
+    pub const fn typname(self) -> &'static str {
+        match self {
+            OidKind::Oid => "oid",
+            OidKind::Xid => "xid",
+            OidKind::Cid => "cid",
+            OidKind::RegClass => "regclass",
+            OidKind::RegCollation => "regcollation",
+            OidKind::RegConfig => "regconfig",
+            OidKind::RegDictionary => "regdictionary",
+            OidKind::RegNamespace => "regnamespace",
+            OidKind::RegOper => "regoper",
+            OidKind::RegOperator => "regoperator",
+            OidKind::RegProc => "regproc",
+            OidKind::RegProcedure => "regprocedure",
+            OidKind::RegRole => "regrole",
+            OidKind::RegType => "regtype",
+        }
+    }
+
+    pub const fn oid(self) -> u32 {
+        match self {
+            OidKind::Oid => 26,
+            OidKind::Xid => 28,
+            OidKind::Cid => 29,
+            OidKind::RegClass => 2205,
+            OidKind::RegCollation => 4191,
+            OidKind::RegConfig => 3734,
+            OidKind::RegDictionary => 3769,
+            OidKind::RegNamespace => 4089,
+            OidKind::RegOper => 2203,
+            OidKind::RegOperator => 2204,
+            OidKind::RegProc => 24,
+            OidKind::RegProcedure => 2202,
+            OidKind::RegRole => 4096,
+            OidKind::RegType => 2206,
+        }
+    }
+
+    /// The kind with this pg_type.typname, or None for another type.
+    pub fn from_typname(typname: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.typname() == typname)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +141,22 @@ pub enum PostgresType {
     Timestamp,
     TimestampTz(String),
     Interval,
+    TimeTz,
+    Name,
+    Xml,
+    JsonPath,
+    Money,
+    Uuid,
+    MacAddr,
+    MacAddr8,
+    /// The single-byte "char" type, not bpchar.
+    InternalChar,
+    Oid(OidKind),
+    Xid8,
+    PgLsn,
+    Inet,
+    Cidr,
+    Tid,
     List((String, Box<Column>)),
     Null,
 }
@@ -73,6 +181,21 @@ impl PostgresType {
             PostgresType::Timestamp => TypeSize::Fixed(8),
             PostgresType::TimestampTz(_) => TypeSize::Fixed(8),
             PostgresType::Interval => TypeSize::Fixed(16),
+            PostgresType::TimeTz => TypeSize::Fixed(12),
+            PostgresType::Name => TypeSize::Variable,
+            PostgresType::Xml => TypeSize::Variable,
+            PostgresType::JsonPath => TypeSize::Variable,
+            PostgresType::Money => TypeSize::Fixed(8),
+            PostgresType::Uuid => TypeSize::Fixed(16),
+            PostgresType::MacAddr => TypeSize::Fixed(6),
+            PostgresType::MacAddr8 => TypeSize::Fixed(8),
+            PostgresType::InternalChar => TypeSize::Fixed(1),
+            PostgresType::Oid(_) => TypeSize::Fixed(4),
+            PostgresType::Xid8 => TypeSize::Fixed(8),
+            PostgresType::PgLsn => TypeSize::Fixed(8),
+            PostgresType::Inet => TypeSize::Variable,
+            PostgresType::Cidr => TypeSize::Variable,
+            PostgresType::Tid => TypeSize::Fixed(6),
             PostgresType::Numeric => TypeSize::Variable,
             PostgresType::List(_) => TypeSize::Variable,
             PostgresType::Null => TypeSize::Fixed(0),
@@ -98,6 +221,21 @@ impl PostgresType {
             PostgresType::Timestamp => Some(1114),
             PostgresType::TimestampTz(_) => Some(1184),
             PostgresType::Interval => Some(1186),
+            PostgresType::TimeTz => Some(1266),
+            PostgresType::Name => Some(19),
+            PostgresType::Xml => Some(142),
+            PostgresType::JsonPath => Some(4072),
+            PostgresType::Money => Some(790),
+            PostgresType::Uuid => Some(2950),
+            PostgresType::MacAddr => Some(829),
+            PostgresType::MacAddr8 => Some(774),
+            PostgresType::InternalChar => Some(18),
+            PostgresType::Oid(kind) => Some(kind.oid()),
+            PostgresType::Xid8 => Some(5069),
+            PostgresType::PgLsn => Some(3220),
+            PostgresType::Inet => Some(869),
+            PostgresType::Cidr => Some(650),
+            PostgresType::Tid => Some(27),
             PostgresType::List(_) => None,
             PostgresType::Null => None,
         }
@@ -122,6 +260,22 @@ impl PostgresType {
             PostgresType::Timestamp => "TIMESTAMP".to_string(),
             PostgresType::TimestampTz(_) => "TIMESTAMPTZ".to_string(),
             PostgresType::Interval => "INTERVAL".to_string(),
+            PostgresType::TimeTz => "TIMETZ".to_string(),
+            PostgresType::Name => "NAME".to_string(),
+            PostgresType::Xml => "XML".to_string(),
+            PostgresType::JsonPath => "JSONPATH".to_string(),
+            PostgresType::Money => "MONEY".to_string(),
+            PostgresType::Uuid => "UUID".to_string(),
+            PostgresType::MacAddr => "MACADDR".to_string(),
+            PostgresType::MacAddr8 => "MACADDR8".to_string(),
+            // Quoted, since a bare CHAR is bpchar.
+            PostgresType::InternalChar => "\"char\"".to_string(),
+            PostgresType::Oid(kind) => kind.typname().to_uppercase(),
+            PostgresType::Xid8 => "XID8".to_string(),
+            PostgresType::PgLsn => "PG_LSN".to_string(),
+            PostgresType::Inet => "INET".to_string(),
+            PostgresType::Cidr => "CIDR".to_string(),
+            PostgresType::Tid => "TID".to_string(),
             PostgresType::List((_, column)) => {
                 // arrays of structs and such are not supported
                 let inner_tp = column.data_type.name().unwrap();
@@ -156,6 +310,21 @@ impl PostgresType {
             PostgresType::Timestamp => "timestamp",
             PostgresType::TimestampTz(_) => "timestamptz",
             PostgresType::Interval => "interval",
+            PostgresType::TimeTz => "timetz",
+            PostgresType::Name => "name",
+            PostgresType::Xml => "xml",
+            PostgresType::JsonPath => "jsonpath",
+            PostgresType::Money => "money",
+            PostgresType::Uuid => "uuid",
+            PostgresType::MacAddr => "macaddr",
+            PostgresType::MacAddr8 => "macaddr8",
+            PostgresType::InternalChar => "char",
+            PostgresType::Oid(kind) => kind.typname(),
+            PostgresType::Xid8 => "xid8",
+            PostgresType::PgLsn => "pg_lsn",
+            PostgresType::Inet => "inet",
+            PostgresType::Cidr => "cidr",
+            PostgresType::Tid => "tid",
             PostgresType::List((_, column)) => {
                 return match &column.data_type {
                     // Postgres has one array type per element type, whatever the
@@ -222,7 +391,21 @@ impl PostgresType {
             "timestamp" => PostgresType::Timestamp,
             "timestamptz" => PostgresType::TimestampTz(timezone.to_string()),
             "interval" => PostgresType::Interval,
-            _ => return None,
+            "timetz" => PostgresType::TimeTz,
+            "name" => PostgresType::Name,
+            "xml" => PostgresType::Xml,
+            "jsonpath" => PostgresType::JsonPath,
+            "money" => PostgresType::Money,
+            "uuid" => PostgresType::Uuid,
+            "macaddr" => PostgresType::MacAddr,
+            "macaddr8" => PostgresType::MacAddr8,
+            "char" => PostgresType::InternalChar,
+            "xid8" => PostgresType::Xid8,
+            "pg_lsn" => PostgresType::PgLsn,
+            "inet" => PostgresType::Inet,
+            "cidr" => PostgresType::Cidr,
+            "tid" => PostgresType::Tid,
+            other => PostgresType::Oid(OidKind::from_typname(other)?),
         };
         Some(pg_type)
     }
@@ -230,7 +413,7 @@ impl PostgresType {
     /// The Postgres type a field's metadata names, with the parts the name
     /// leaves out, an array's element and a timestamptz's time zone, taken
     /// from the field's Arrow type.
-    fn from_typname(typname: &str, field: &Field) -> Result<Self, ErrorKind> {
+    pub(crate) fn from_typname(typname: &str, field: &Field) -> Result<Self, ErrorKind> {
         if typname.starts_with('_') {
             return match field.data_type() {
                 DataType::List(element) | DataType::LargeList(element) => Ok(PostgresType::List((
@@ -279,6 +462,20 @@ impl From<PostgresType> for DataType {
                 DataType::Timestamp(TimeUnit::Microsecond, Some(timezone.into()))
             }
             PostgresType::Interval => DataType::Struct(interval_fields()),
+            PostgresType::TimeTz => DataType::Struct(timetz_fields()),
+            PostgresType::Name => DataType::Utf8,
+            PostgresType::Xml => DataType::Utf8,
+            PostgresType::JsonPath => DataType::Utf8,
+            PostgresType::Money => DataType::Int64,
+            PostgresType::Uuid => DataType::FixedSizeBinary(UUID_SIZE),
+            PostgresType::MacAddr => DataType::FixedSizeBinary(MACADDR_SIZE),
+            PostgresType::MacAddr8 => DataType::FixedSizeBinary(MACADDR8_SIZE),
+            PostgresType::InternalChar => DataType::UInt8,
+            PostgresType::Oid(_) => DataType::UInt32,
+            PostgresType::Xid8 => DataType::UInt64,
+            PostgresType::PgLsn => DataType::UInt64,
+            PostgresType::Inet | PostgresType::Cidr => DataType::Struct(inet_fields()),
+            PostgresType::Tid => DataType::Struct(tid_fields()),
             PostgresType::List((name, column)) => {
                 let name = name.replace("list_", "");
                 DataType::List(Arc::new(column.to_field(&name)))
@@ -313,6 +510,9 @@ impl TryFrom<DataType> for PostgresType {
                 PostgresType::Interval
             }
             DataType::Struct(ref fields) if is_interval_struct(fields) => PostgresType::Interval,
+            DataType::Struct(ref fields) if is_timetz_struct(fields) => PostgresType::TimeTz,
+            DataType::Struct(ref fields) if is_inet_struct(fields) => PostgresType::Inet,
+            DataType::Struct(ref fields) if is_tid_struct(fields) => PostgresType::Tid,
             DataType::List(element) | DataType::LargeList(element) => PostgresType::List((
                 element.name().to_string(),
                 Box::new(Column::try_from(element.as_ref())?),

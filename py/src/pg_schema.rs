@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyNotImplemented;
 
 macro_rules! impl_simple {
-    ($struct:ident, $pg_type:path) => {
+    ($struct:ident, $pg_type:expr) => {
         #[pymethods]
         impl $struct {
             #[new]
@@ -196,6 +196,188 @@ pub struct Interval;
 impl_simple!(Interval, pgpq::pg_schema::PostgresType::Interval);
 
 #[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimeTz;
+impl_simple!(TimeTz, pgpq::pg_schema::PostgresType::TimeTz);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Name;
+impl_simple!(Name, pgpq::pg_schema::PostgresType::Name);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Xml;
+impl_simple!(Xml, pgpq::pg_schema::PostgresType::Xml);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonPath;
+impl_simple!(JsonPath, pgpq::pg_schema::PostgresType::JsonPath);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Money;
+impl_simple!(Money, pgpq::pg_schema::PostgresType::Money);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Uuid;
+impl_simple!(Uuid, pgpq::pg_schema::PostgresType::Uuid);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct MacAddr;
+impl_simple!(MacAddr, pgpq::pg_schema::PostgresType::MacAddr);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct MacAddr8;
+impl_simple!(MacAddr8, pgpq::pg_schema::PostgresType::MacAddr8);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct InternalChar;
+impl_simple!(InternalChar, pgpq::pg_schema::PostgresType::InternalChar);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Oid;
+impl_simple!(
+    Oid,
+    pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::Oid)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Xid;
+impl_simple!(
+    Xid,
+    pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::Xid)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cid;
+impl_simple!(
+    Cid,
+    pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::Cid)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegClass;
+impl_simple!(
+    RegClass,
+    pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegClass)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegCollation;
+impl_simple!(
+    RegCollation,
+    pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegCollation)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegConfig;
+impl_simple!(
+    RegConfig,
+    pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegConfig)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegDictionary;
+impl_simple!(
+    RegDictionary,
+    pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegDictionary)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegNamespace;
+impl_simple!(
+    RegNamespace,
+    pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegNamespace)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegOper;
+impl_simple!(
+    RegOper,
+    pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegOper)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegOperator;
+impl_simple!(
+    RegOperator,
+    pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegOperator)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegProc;
+impl_simple!(
+    RegProc,
+    pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegProc)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegProcedure;
+impl_simple!(
+    RegProcedure,
+    pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegProcedure)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegRole;
+impl_simple!(
+    RegRole,
+    pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegRole)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegType;
+impl_simple!(
+    RegType,
+    pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegType)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Xid8;
+impl_simple!(Xid8, pgpq::pg_schema::PostgresType::Xid8);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct PgLsn;
+impl_simple!(PgLsn, pgpq::pg_schema::PostgresType::PgLsn);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Inet;
+impl_simple!(Inet, pgpq::pg_schema::PostgresType::Inet);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cidr;
+impl_simple!(Cidr, pgpq::pg_schema::PostgresType::Cidr);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tid;
+impl_simple!(Tid, pgpq::pg_schema::PostgresType::Tid);
+
+#[pyclass(module = "pgpq._pgpq")]
 #[derive(Debug, Clone)]
 pub struct List {
     name: String,
@@ -280,6 +462,34 @@ pub enum PostgresType {
     Timestamp(Timestamp),
     TimestampTz(TimestampTz),
     Interval(Interval),
+    TimeTz(TimeTz),
+    Name(Name),
+    Xml(Xml),
+    JsonPath(JsonPath),
+    Money(Money),
+    Uuid(Uuid),
+    MacAddr(MacAddr),
+    MacAddr8(MacAddr8),
+    InternalChar(InternalChar),
+    Oid(Oid),
+    Xid(Xid),
+    Cid(Cid),
+    RegClass(RegClass),
+    RegCollation(RegCollation),
+    RegConfig(RegConfig),
+    RegDictionary(RegDictionary),
+    RegNamespace(RegNamespace),
+    RegOper(RegOper),
+    RegOperator(RegOperator),
+    RegProc(RegProc),
+    RegProcedure(RegProcedure),
+    RegRole(RegRole),
+    RegType(RegType),
+    Xid8(Xid8),
+    PgLsn(PgLsn),
+    Inet(Inet),
+    Cidr(Cidr),
+    Tid(Tid),
     List(List),
 }
 
@@ -304,6 +514,34 @@ impl From<PostgresType> for pgpq::pg_schema::PostgresType {
             PostgresType::Timestamp(inner) => inner.into(),
             PostgresType::TimestampTz(inner) => inner.into(),
             PostgresType::Interval(inner) => inner.into(),
+            PostgresType::TimeTz(inner) => inner.into(),
+            PostgresType::Name(inner) => inner.into(),
+            PostgresType::Xml(inner) => inner.into(),
+            PostgresType::JsonPath(inner) => inner.into(),
+            PostgresType::Money(inner) => inner.into(),
+            PostgresType::Uuid(inner) => inner.into(),
+            PostgresType::MacAddr(inner) => inner.into(),
+            PostgresType::MacAddr8(inner) => inner.into(),
+            PostgresType::InternalChar(inner) => inner.into(),
+            PostgresType::Oid(inner) => inner.into(),
+            PostgresType::Xid(inner) => inner.into(),
+            PostgresType::Cid(inner) => inner.into(),
+            PostgresType::RegClass(inner) => inner.into(),
+            PostgresType::RegCollation(inner) => inner.into(),
+            PostgresType::RegConfig(inner) => inner.into(),
+            PostgresType::RegDictionary(inner) => inner.into(),
+            PostgresType::RegNamespace(inner) => inner.into(),
+            PostgresType::RegOper(inner) => inner.into(),
+            PostgresType::RegOperator(inner) => inner.into(),
+            PostgresType::RegProc(inner) => inner.into(),
+            PostgresType::RegProcedure(inner) => inner.into(),
+            PostgresType::RegRole(inner) => inner.into(),
+            PostgresType::RegType(inner) => inner.into(),
+            PostgresType::Xid8(inner) => inner.into(),
+            PostgresType::PgLsn(inner) => inner.into(),
+            PostgresType::Inet(inner) => inner.into(),
+            PostgresType::Cidr(inner) => inner.into(),
+            PostgresType::Tid(inner) => inner.into(),
             PostgresType::List(inner) => inner.into(),
         }
     }
@@ -332,6 +570,62 @@ impl From<pgpq::pg_schema::PostgresType> for PostgresType {
                 PostgresType::TimestampTz(TimestampTz { timezone })
             }
             pgpq::pg_schema::PostgresType::Interval => PostgresType::Interval(Interval),
+            pgpq::pg_schema::PostgresType::TimeTz => PostgresType::TimeTz(TimeTz),
+            pgpq::pg_schema::PostgresType::Name => PostgresType::Name(Name),
+            pgpq::pg_schema::PostgresType::Xml => PostgresType::Xml(Xml),
+            pgpq::pg_schema::PostgresType::JsonPath => PostgresType::JsonPath(JsonPath),
+            pgpq::pg_schema::PostgresType::Money => PostgresType::Money(Money),
+            pgpq::pg_schema::PostgresType::Uuid => PostgresType::Uuid(Uuid),
+            pgpq::pg_schema::PostgresType::MacAddr => PostgresType::MacAddr(MacAddr),
+            pgpq::pg_schema::PostgresType::MacAddr8 => PostgresType::MacAddr8(MacAddr8),
+            pgpq::pg_schema::PostgresType::InternalChar => PostgresType::InternalChar(InternalChar),
+            pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::Oid) => {
+                PostgresType::Oid(Oid)
+            }
+            pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::Xid) => {
+                PostgresType::Xid(Xid)
+            }
+            pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::Cid) => {
+                PostgresType::Cid(Cid)
+            }
+            pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegClass) => {
+                PostgresType::RegClass(RegClass)
+            }
+            pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegCollation) => {
+                PostgresType::RegCollation(RegCollation)
+            }
+            pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegConfig) => {
+                PostgresType::RegConfig(RegConfig)
+            }
+            pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegDictionary) => {
+                PostgresType::RegDictionary(RegDictionary)
+            }
+            pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegNamespace) => {
+                PostgresType::RegNamespace(RegNamespace)
+            }
+            pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegOper) => {
+                PostgresType::RegOper(RegOper)
+            }
+            pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegOperator) => {
+                PostgresType::RegOperator(RegOperator)
+            }
+            pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegProc) => {
+                PostgresType::RegProc(RegProc)
+            }
+            pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegProcedure) => {
+                PostgresType::RegProcedure(RegProcedure)
+            }
+            pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegRole) => {
+                PostgresType::RegRole(RegRole)
+            }
+            pgpq::pg_schema::PostgresType::Oid(pgpq::pg_schema::OidKind::RegType) => {
+                PostgresType::RegType(RegType)
+            }
+            pgpq::pg_schema::PostgresType::Xid8 => PostgresType::Xid8(Xid8),
+            pgpq::pg_schema::PostgresType::PgLsn => PostgresType::PgLsn(PgLsn),
+            pgpq::pg_schema::PostgresType::Inet => PostgresType::Inet(Inet),
+            pgpq::pg_schema::PostgresType::Cidr => PostgresType::Cidr(Cidr),
+            pgpq::pg_schema::PostgresType::Tid => PostgresType::Tid(Tid),
             pgpq::pg_schema::PostgresType::List((name, inner)) => {
                 PostgresType::List(List::new((*inner).into(), name))
             }
@@ -361,6 +655,34 @@ impl PythonRepr for PostgresType {
             PostgresType::Timestamp(inner) => inner.py_repr(py),
             PostgresType::TimestampTz(inner) => inner.py_repr(py),
             PostgresType::Interval(inner) => inner.py_repr(py),
+            PostgresType::TimeTz(inner) => inner.py_repr(py),
+            PostgresType::Name(inner) => inner.py_repr(py),
+            PostgresType::Xml(inner) => inner.py_repr(py),
+            PostgresType::JsonPath(inner) => inner.py_repr(py),
+            PostgresType::Money(inner) => inner.py_repr(py),
+            PostgresType::Uuid(inner) => inner.py_repr(py),
+            PostgresType::MacAddr(inner) => inner.py_repr(py),
+            PostgresType::MacAddr8(inner) => inner.py_repr(py),
+            PostgresType::InternalChar(inner) => inner.py_repr(py),
+            PostgresType::Oid(inner) => inner.py_repr(py),
+            PostgresType::Xid(inner) => inner.py_repr(py),
+            PostgresType::Cid(inner) => inner.py_repr(py),
+            PostgresType::RegClass(inner) => inner.py_repr(py),
+            PostgresType::RegCollation(inner) => inner.py_repr(py),
+            PostgresType::RegConfig(inner) => inner.py_repr(py),
+            PostgresType::RegDictionary(inner) => inner.py_repr(py),
+            PostgresType::RegNamespace(inner) => inner.py_repr(py),
+            PostgresType::RegOper(inner) => inner.py_repr(py),
+            PostgresType::RegOperator(inner) => inner.py_repr(py),
+            PostgresType::RegProc(inner) => inner.py_repr(py),
+            PostgresType::RegProcedure(inner) => inner.py_repr(py),
+            PostgresType::RegRole(inner) => inner.py_repr(py),
+            PostgresType::RegType(inner) => inner.py_repr(py),
+            PostgresType::Xid8(inner) => inner.py_repr(py),
+            PostgresType::PgLsn(inner) => inner.py_repr(py),
+            PostgresType::Inet(inner) => inner.py_repr(py),
+            PostgresType::Cidr(inner) => inner.py_repr(py),
+            PostgresType::Tid(inner) => inner.py_repr(py),
             PostgresType::List(inner) => inner.py_repr(py),
         }
     }
@@ -406,6 +728,46 @@ impl Column {
                 inner.clone().into_pyobject(py)?.into_any().unbind()
             }
             PostgresType::Interval(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::TimeTz(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Name(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Xml(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::JsonPath(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Money(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Uuid(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::MacAddr(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::MacAddr8(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::InternalChar(inner) => {
+                inner.clone().into_pyobject(py)?.into_any().unbind()
+            }
+            PostgresType::Oid(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Xid(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Cid(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::RegClass(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::RegCollation(inner) => {
+                inner.clone().into_pyobject(py)?.into_any().unbind()
+            }
+            PostgresType::RegConfig(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::RegDictionary(inner) => {
+                inner.clone().into_pyobject(py)?.into_any().unbind()
+            }
+            PostgresType::RegNamespace(inner) => {
+                inner.clone().into_pyobject(py)?.into_any().unbind()
+            }
+            PostgresType::RegOper(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::RegOperator(inner) => {
+                inner.clone().into_pyobject(py)?.into_any().unbind()
+            }
+            PostgresType::RegProc(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::RegProcedure(inner) => {
+                inner.clone().into_pyobject(py)?.into_any().unbind()
+            }
+            PostgresType::RegRole(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::RegType(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Xid8(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::PgLsn(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Inet(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Cidr(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Tid(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
             PostgresType::List(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
         };
         Ok(obj)

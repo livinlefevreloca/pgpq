@@ -9,13 +9,16 @@ use std::{any::type_name, convert::identity, sync::Arc};
 
 use crate::array::{ArrayHeader, ArrayShape, ListLevels};
 use crate::error::ErrorKind;
+use crate::inet::{is_inet_struct, PgInet, ADDRESS_FIELD, NETMASK_BITS_FIELD};
 use crate::interval::{
     is_interval_struct, PgInterval, DAYS_FIELD, INTERVAL_SIZE, MICROSECONDS_FIELD, MONTHS_FIELD,
 };
 use crate::numeric::string_to_numeric;
 use crate::pg_schema::{
-    Column, PostgresType, TypeSize, MAX_ARRAY_DIMENSIONS, PG_TYPE_METADATA_KEY,
+    Column, OidKind, PostgresType, TypeSize, MAX_ARRAY_DIMENSIONS, PG_TYPE_METADATA_KEY,
 };
+use crate::tid::{is_tid_struct, PgTid, BLOCK_FIELD, OFFSET_FIELD, TID_SIZE};
+use crate::timetz::{is_timetz_struct, PgTimeTz, TIMETZ_SIZE, TIME_FIELD, UTC_OFFSET_FIELD};
 
 #[inline]
 pub(crate) fn downcast_checked<'a, T: 'static>(
@@ -64,6 +67,13 @@ pub enum Encoder<'a> {
     DurationSecond(DurationSecondEncoder<'a>),
     IntervalMonthDayNano(IntervalMonthDayNanoEncoder<'a>),
     Interval(IntervalEncoder<'a>),
+    TimeTz(TimeTzEncoder<'a>),
+    InternalChar(InternalCharEncoder<'a>),
+    Oid(OidEncoder<'a>),
+    UInt64(UInt64Encoder<'a>),
+    FixedSizeBinary(FixedSizeBinaryEncoder<'a>),
+    Inet(InetEncoder<'a>),
+    Tid(TidEncoder<'a>),
     Binary(BinaryEncoder<'a>),
     LargeBinary(LargeBinaryEncoder<'a>),
     String(StringEncoder<'a>),
@@ -245,6 +255,43 @@ impl_encode!(
     type_size_fixed(PostgresType::Float8.size()),
     identity,
     BufMut::put_f64
+);
+
+/// Encodes a UInt8 column as the single-byte "char" type.
+#[derive(Debug)]
+pub struct InternalCharEncoder<'a> {
+    arr: &'a arrow_array::UInt8Array,
+}
+impl_encode!(
+    InternalCharEncoder,
+    type_size_fixed(PostgresType::InternalChar.size()),
+    identity,
+    BufMut::put_u8
+);
+
+/// Encodes a UInt32 column as oid, xid, cid or a reg* type, which share one
+/// format.
+#[derive(Debug)]
+pub struct OidEncoder<'a> {
+    arr: &'a arrow_array::UInt32Array,
+}
+impl_encode!(
+    OidEncoder,
+    type_size_fixed(PostgresType::Oid(OidKind::Oid).size()),
+    identity,
+    BufMut::put_u32
+);
+
+/// Encodes a UInt64 column as xid8 or pg_lsn, which share one format.
+#[derive(Debug)]
+pub struct UInt64Encoder<'a> {
+    arr: &'a arrow_array::UInt64Array,
+}
+impl_encode!(
+    UInt64Encoder,
+    type_size_fixed(PostgresType::Xid8.size()),
+    identity,
+    BufMut::put_u64
 );
 
 pub(crate) const PG_BASE_TIMESTAMP_OFFSET_US: i64 = 946_684_800_000_000; // microseconds between 2000-01-01 at midnight (Postgres's epoch) and 1970-01-01 (Arrow's / UNIX epoch)
@@ -535,6 +582,134 @@ impl<'a> Encode for IntervalEncoder<'a> {
     }
 }
 
+/// Encodes a timetz struct of the local time and its UTC offset.
+#[derive(Debug)]
+pub struct TimeTzEncoder<'a> {
+    arr: &'a arrow_array::StructArray,
+    time: &'a arrow_array::Time64MicrosecondArray,
+    utc_offset_seconds: &'a arrow_array::Int32Array,
+}
+
+impl<'a> Encode for TimeTzEncoder<'a> {
+    fn encode(&self, row: usize, buf: &mut BytesMut) -> Result<(), ErrorKind> {
+        if self.arr.is_null(row) {
+            buf.put_i32(-1);
+            return Ok(());
+        }
+
+        buf.put_i32(TIMETZ_SIZE as i32);
+        PgTimeTz {
+            microseconds: self.time.value(row),
+            utc_offset_seconds: self.utc_offset_seconds.value(row),
+        }
+        .encode(buf);
+        Ok(())
+    }
+    fn size_hint(&self) -> Result<usize, ErrorKind> {
+        let null_count = self.arr.null_count();
+        let item_count = self.arr.len();
+        Ok((item_count - null_count) * TIMETZ_SIZE + item_count)
+    }
+}
+
+/// Encodes a tid struct of a block and an offset.
+#[derive(Debug)]
+pub struct TidEncoder<'a> {
+    arr: &'a arrow_array::StructArray,
+    block: &'a arrow_array::UInt32Array,
+    offset: &'a arrow_array::UInt16Array,
+}
+
+impl<'a> Encode for TidEncoder<'a> {
+    fn encode(&self, row: usize, buf: &mut BytesMut) -> Result<(), ErrorKind> {
+        if self.arr.is_null(row) {
+            buf.put_i32(-1);
+            return Ok(());
+        }
+
+        buf.put_i32(TID_SIZE as i32);
+        PgTid {
+            block: self.block.value(row),
+            offset: self.offset.value(row),
+        }
+        .encode(buf);
+        Ok(())
+    }
+    fn size_hint(&self) -> Result<usize, ErrorKind> {
+        let null_count = self.arr.null_count();
+        let item_count = self.arr.len();
+        Ok((item_count - null_count) * TID_SIZE + item_count)
+    }
+}
+
+/// Encodes an inet struct of an address as text and a netmask length, as inet
+/// or cidr.
+#[derive(Debug)]
+pub struct InetEncoder<'a> {
+    arr: &'a arrow_array::StructArray,
+    address: &'a arrow_array::StringArray,
+    netmask_bits: &'a arrow_array::UInt8Array,
+    is_cidr: bool,
+    field: String,
+}
+
+impl<'a> InetEncoder<'a> {
+    fn inet(&self, row: usize) -> Result<PgInet, ErrorKind> {
+        PgInet::from_text(self.address.value(row), self.netmask_bits.value(row)).map_err(|reason| {
+            ErrorKind::Encode {
+                reason: format!("column {}: {reason}", self.field),
+            }
+        })
+    }
+}
+
+impl<'a> Encode for InetEncoder<'a> {
+    fn encode(&self, row: usize, buf: &mut BytesMut) -> Result<(), ErrorKind> {
+        if self.arr.is_null(row) {
+            buf.put_i32(-1);
+            return Ok(());
+        }
+
+        let inet = self.inet(row)?;
+        buf.put_i32(inet.encoded_size() as i32);
+        inet.encode(self.is_cidr, buf);
+        Ok(())
+    }
+    fn size_hint(&self) -> Result<usize, ErrorKind> {
+        let mut total = 0;
+        for row in 0..self.arr.len() {
+            if !self.arr.is_null(row) {
+                total += self.inet(row)?.encoded_size();
+            }
+        }
+        Ok(total)
+    }
+}
+
+/// Encodes a fixed-size binary column as uuid, macaddr, macaddr8 or bytea.
+#[derive(Debug)]
+pub struct FixedSizeBinaryEncoder<'a> {
+    arr: &'a arrow_array::FixedSizeBinaryArray,
+}
+
+impl<'a> Encode for FixedSizeBinaryEncoder<'a> {
+    fn encode(&self, row: usize, buf: &mut BytesMut) -> Result<(), ErrorKind> {
+        if self.arr.is_null(row) {
+            buf.put_i32(-1);
+            return Ok(());
+        }
+
+        buf.put_i32(self.arr.value_length());
+        buf.put_slice(self.arr.value(row));
+        Ok(())
+    }
+    fn size_hint(&self) -> Result<usize, ErrorKind> {
+        let null_count = self.arr.null_count();
+        let item_count = self.arr.len();
+        Ok((item_count - null_count) * self.arr.value_length() as usize + item_count)
+    }
+}
+
 #[derive(Debug)]
 pub struct GenericBinaryEncoder<'a, T: OffsetSizeTrait> {
     arr: &'a arrow_array::GenericBinaryArray<T>,
@@ -593,15 +768,16 @@ impl<'a, T: OffsetSizeTrait> Encode for GenericStringEncoder<'a, T> {
             }
             let v = self.arr.value(row).as_bytes();
             let mut len = v.len();
-            if matches!(self.output, StringOutputType::Jsonb) {
+            let version = self.output.version_byte();
+            if version.is_some() {
                 len += 1;
             }
             match i32::try_from(len) {
                 Ok(l) => buf.put_i32(l),
                 Err(_) => return Err(ErrorKind::field_too_large(&self.field, len)),
             }
-            if matches!(self.output, StringOutputType::Jsonb) {
-                buf.put_u8(1) // JSONB format version
+            if let Some(version) = version {
+                buf.put_u8(version)
             }
             buf.extend_from_slice(v);
         }
@@ -612,8 +788,8 @@ impl<'a, T: OffsetSizeTrait> Encode for GenericStringEncoder<'a, T> {
         for row in 0..self.arr.len() {
             total += self.arr.value(row).len();
         }
-        if matches!(self.output, StringOutputType::Jsonb) {
-            total += self.arr.len() // For JSONB format version
+        if self.output.version_byte().is_some() {
+            total += self.arr.len()
         }
         Ok(total)
     }
@@ -875,7 +1051,7 @@ macro_rules! impl_encoder_builder_stateless_with_variable_output {
                     return Err(ErrorKind::unsupported_encoding(
                         &field.name(),
                         &output,
-                        &[PostgresType::Char, PostgresType::Int2],
+                        &$allowed_pg_data_types,
                     ));
                 }
                 Ok(Self { field, output })
@@ -989,12 +1165,14 @@ impl_encoder_builder_stateless!(
 #[derive(Debug, Clone, PartialEq)]
 pub struct Int64EncoderBuilder {
     field: Arc<Field>,
+    output: PostgresType,
 }
-impl_encoder_builder_stateless!(
+impl_encoder_builder_stateless_with_variable_output!(
     Int64EncoderBuilder,
     Encoder::Int64,
     Int64Encoder,
     PostgresType::Int8,
+    [PostgresType::Int8, PostgresType::Money],
     |dt: &DataType| matches!(dt, DataType::Int64)
 );
 
@@ -1175,6 +1353,295 @@ impl_encoder_builder_stateless_with_field!(
     |dt: &DataType| matches!(dt, DataType::Interval(IntervalUnit::MonthDayNano))
 );
 
+/// Implements new and new_with_output for a builder whose Postgres output is
+/// one of several types that share an Arrow type.
+///
+/// new takes the output from the field's pg_type metadata when it names an
+/// allowed type, and otherwise the default, or fails when there is none.
+macro_rules! impl_encoder_builder_output {
+    ($struct_name:ident, $default:expr, $allowed:expr, $check_data_type:expr) => {
+        impl $struct_name {
+            pub fn new(field: Arc<Field>) -> Result<Self, ErrorKind> {
+                let output = metadata_output(&field, &$allowed)
+                    .or($default)
+                    .ok_or_else(|| ErrorKind::unsupported_metadata_output(&field, &$allowed))?;
+                Self::new_with_output(field, output)
+            }
+
+            pub fn new_with_output(
+                field: Arc<Field>,
+                output: PostgresType,
+            ) -> Result<Self, ErrorKind> {
+                if !$allowed.contains(&output) {
+                    return Err(ErrorKind::unsupported_encoding(
+                        field.name(),
+                        &output,
+                        &$allowed,
+                    ));
+                }
+
+                if !$check_data_type(field.data_type(), &output) {
+                    return Err(ErrorKind::FieldTypeNotSupported {
+                        encoder: stringify!($struct_name).to_string(),
+                        tp: field.data_type().clone(),
+                        field: field.name().clone(),
+                    });
+                }
+
+                Ok(Self { field, output })
+            }
+        }
+    };
+}
+
+/// The Postgres type a field's pg_type metadata names, when it is one of the
+/// allowed outputs.
+fn metadata_output(field: &Field, allowed: &[PostgresType]) -> Option<PostgresType> {
+    let typname = field.metadata().get(PG_TYPE_METADATA_KEY)?;
+    PostgresType::from_typname(typname, field)
+        .ok()
+        .filter(|output| allowed.contains(output))
+}
+
+/// One part of a struct column, by name, downcast to its Arrow array type.
+fn struct_part<'a, T: 'static>(
+    arr: &'a arrow_array::StructArray,
+    part: &str,
+    field: &str,
+    expected: &str,
+) -> Result<&'a T, ErrorKind> {
+    let column = arr
+        .column_by_name(part)
+        .ok_or_else(|| ErrorKind::mismatched_column_type(field, expected, arr.data_type()))?;
+    downcast_checked(column.as_ref(), field)
+}
+
+/// The Postgres types a fixed-size binary column can be written as.
+const FIXED_SIZE_BINARY_OUTPUTS: [PostgresType; 4] = [
+    PostgresType::Bytea,
+    PostgresType::Uuid,
+    PostgresType::MacAddr,
+    PostgresType::MacAddr8,
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FixedSizeBinaryEncoderBuilder {
+    field: Arc<Field>,
+    output: PostgresType,
+}
+impl_encoder_builder_output!(
+    FixedSizeBinaryEncoderBuilder,
+    Some(PostgresType::Bytea),
+    FIXED_SIZE_BINARY_OUTPUTS,
+    // bytea takes any width, and the others only their own.
+    |dt: &DataType, output: &PostgresType| match output {
+        PostgresType::Bytea => matches!(dt, DataType::FixedSizeBinary(_)),
+        other => *dt == DataType::from(other.clone()),
+    }
+);
+
+impl BuildEncoder for FixedSizeBinaryEncoderBuilder {
+    fn try_new<'a, 'b: 'a>(&'b self, arr: &'a dyn Array) -> Result<Encoder<'a>, ErrorKind> {
+        Ok(Encoder::FixedSizeBinary(FixedSizeBinaryEncoder {
+            arr: downcast_checked(arr, self.field.name())?,
+        }))
+    }
+    fn schema(&self) -> Column {
+        Column {
+            data_type: self.output.clone(),
+            nullable: self.field.is_nullable(),
+        }
+    }
+    fn field(&self) -> Arc<Field> {
+        self.field.clone()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InternalCharEncoderBuilder {
+    field: Arc<Field>,
+}
+impl_encoder_builder_stateless!(
+    InternalCharEncoderBuilder,
+    Encoder::InternalChar,
+    InternalCharEncoder,
+    PostgresType::InternalChar,
+    |dt: &DataType| matches!(dt, DataType::UInt8)
+);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OidEncoderBuilder {
+    field: Arc<Field>,
+    output: PostgresType,
+}
+impl_encoder_builder_output!(
+    OidEncoderBuilder,
+    Some(PostgresType::Oid(OidKind::Oid)),
+    OidKind::ALL.map(PostgresType::Oid),
+    |dt: &DataType, _: &PostgresType| matches!(dt, DataType::UInt32)
+);
+
+impl BuildEncoder for OidEncoderBuilder {
+    fn try_new<'a, 'b: 'a>(&'b self, arr: &'a dyn Array) -> Result<Encoder<'a>, ErrorKind> {
+        Ok(Encoder::Oid(OidEncoder {
+            arr: downcast_checked(arr, self.field.name())?,
+        }))
+    }
+    fn schema(&self) -> Column {
+        Column {
+            data_type: self.output.clone(),
+            nullable: self.field.is_nullable(),
+        }
+    }
+    fn field(&self) -> Arc<Field> {
+        self.field.clone()
+    }
+}
+
+/// A UInt64 column has no default Postgres type: int8 cannot hold every
+/// value, so the field's metadata has to name xid8 or pg_lsn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UInt64EncoderBuilder {
+    field: Arc<Field>,
+    output: PostgresType,
+}
+impl_encoder_builder_output!(
+    UInt64EncoderBuilder,
+    None,
+    [PostgresType::Xid8, PostgresType::PgLsn],
+    |dt: &DataType, _: &PostgresType| matches!(dt, DataType::UInt64)
+);
+
+impl BuildEncoder for UInt64EncoderBuilder {
+    fn try_new<'a, 'b: 'a>(&'b self, arr: &'a dyn Array) -> Result<Encoder<'a>, ErrorKind> {
+        Ok(Encoder::UInt64(UInt64Encoder {
+            arr: downcast_checked(arr, self.field.name())?,
+        }))
+    }
+    fn schema(&self) -> Column {
+        Column {
+            data_type: self.output.clone(),
+            nullable: self.field.is_nullable(),
+        }
+    }
+    fn field(&self) -> Arc<Field> {
+        self.field.clone()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InetEncoderBuilder {
+    field: Arc<Field>,
+    output: PostgresType,
+}
+impl_encoder_builder_output!(
+    InetEncoderBuilder,
+    Some(PostgresType::Inet),
+    [PostgresType::Inet, PostgresType::Cidr],
+    |dt: &DataType, _: &PostgresType| matches!(dt, DataType::Struct(fields) if is_inet_struct(fields))
+);
+
+impl BuildEncoder for InetEncoderBuilder {
+    fn try_new<'a, 'b: 'a>(&'b self, arr: &'a dyn Array) -> Result<Encoder<'a>, ErrorKind> {
+        let field = self.field.name();
+        let arr: &arrow_array::StructArray = downcast_checked(arr, field)?;
+        Ok(Encoder::Inet(InetEncoder {
+            arr,
+            address: struct_part(arr, ADDRESS_FIELD, field, "an inet struct")?,
+            netmask_bits: struct_part(arr, NETMASK_BITS_FIELD, field, "an inet struct")?,
+            is_cidr: self.output == PostgresType::Cidr,
+            field: field.clone(),
+        }))
+    }
+    fn schema(&self) -> Column {
+        Column {
+            data_type: self.output.clone(),
+            nullable: self.field.is_nullable(),
+        }
+    }
+    fn field(&self) -> Arc<Field> {
+        self.field.clone()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimeTzEncoderBuilder {
+    field: Arc<Field>,
+}
+
+impl TimeTzEncoderBuilder {
+    pub fn new(field: Arc<Field>) -> Result<Self, ErrorKind> {
+        match field.data_type() {
+            DataType::Struct(fields) if is_timetz_struct(fields) => Ok(Self { field }),
+            other => Err(ErrorKind::FieldTypeNotSupported {
+                encoder: "TimeTzEncoderBuilder".to_string(),
+                tp: other.clone(),
+                field: field.name().clone(),
+            }),
+        }
+    }
+}
+
+impl BuildEncoder for TimeTzEncoderBuilder {
+    fn try_new<'a, 'b: 'a>(&'b self, arr: &'a dyn Array) -> Result<Encoder<'a>, ErrorKind> {
+        let field = self.field.name();
+        let arr: &arrow_array::StructArray = downcast_checked(arr, field)?;
+        Ok(Encoder::TimeTz(TimeTzEncoder {
+            arr,
+            time: struct_part(arr, TIME_FIELD, field, "a timetz struct")?,
+            utc_offset_seconds: struct_part(arr, UTC_OFFSET_FIELD, field, "a timetz struct")?,
+        }))
+    }
+    fn schema(&self) -> Column {
+        Column {
+            data_type: PostgresType::TimeTz,
+            nullable: self.field.is_nullable(),
+        }
+    }
+    fn field(&self) -> Arc<Field> {
+        self.field.clone()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TidEncoderBuilder {
+    field: Arc<Field>,
+}
+
+impl TidEncoderBuilder {
+    pub fn new(field: Arc<Field>) -> Result<Self, ErrorKind> {
+        match field.data_type() {
+            DataType::Struct(fields) if is_tid_struct(fields) => Ok(Self { field }),
+            other => Err(ErrorKind::FieldTypeNotSupported {
+                encoder: "TidEncoderBuilder".to_string(),
+                tp: other.clone(),
+                field: field.name().clone(),
+            }),
+        }
+    }
+}
+
+impl BuildEncoder for TidEncoderBuilder {
+    fn try_new<'a, 'b: 'a>(&'b self, arr: &'a dyn Array) -> Result<Encoder<'a>, ErrorKind> {
+        let field = self.field.name();
+        let arr: &arrow_array::StructArray = downcast_checked(arr, field)?;
+        Ok(Encoder::Tid(TidEncoder {
+            arr,
+            block: struct_part(arr, BLOCK_FIELD, field, "a tid struct")?,
+            offset: struct_part(arr, OFFSET_FIELD, field, "a tid struct")?,
+        }))
+    }
+    fn schema(&self) -> Column {
+        Column {
+            data_type: PostgresType::Tid,
+            nullable: self.field.is_nullable(),
+        }
+    }
+    fn field(&self) -> Arc<Field> {
+        self.field.clone()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct IntervalEncoderBuilder {
     field: Arc<Field>,
@@ -1191,18 +1658,6 @@ impl IntervalEncoderBuilder {
             }),
         }
     }
-
-    /// One of the interval struct's parts, by name.
-    fn part<'a, T: 'static>(
-        arr: &'a arrow_array::StructArray,
-        part: &str,
-        field: &str,
-    ) -> Result<&'a T, ErrorKind> {
-        let column = arr.column_by_name(part).ok_or_else(|| {
-            ErrorKind::mismatched_column_type(field, "an interval struct", arr.data_type())
-        })?;
-        downcast_checked(column.as_ref(), field)
-    }
 }
 
 impl BuildEncoder for IntervalEncoderBuilder {
@@ -1211,9 +1666,9 @@ impl BuildEncoder for IntervalEncoderBuilder {
         let arr: &arrow_array::StructArray = downcast_checked(arr, field)?;
         Ok(Encoder::Interval(IntervalEncoder {
             arr,
-            months: Self::part(arr, MONTHS_FIELD, field)?,
-            days: Self::part(arr, DAYS_FIELD, field)?,
-            microseconds: Self::part(arr, MICROSECONDS_FIELD, field)?,
+            months: struct_part(arr, MONTHS_FIELD, field, "an interval struct")?,
+            days: struct_part(arr, DAYS_FIELD, field, "an interval struct")?,
+            microseconds: struct_part(arr, MICROSECONDS_FIELD, field, "an interval struct")?,
         }))
     }
     fn schema(&self) -> Column {
@@ -1235,9 +1690,24 @@ enum StringOutputType {
     Json,
     Jsonb,
     Numeric,
+    Name,
+    Xml,
+    JsonPath,
 }
 
+/// The format version byte that starts a binary jsonb or jsonpath.
+const JSON_FORMAT_VERSION: u8 = 1;
+
 impl StringOutputType {
+    /// The byte written before the text, for the types whose binary format
+    /// starts with a format version.
+    fn version_byte(&self) -> Option<u8> {
+        match self {
+            StringOutputType::Jsonb | StringOutputType::JsonPath => Some(JSON_FORMAT_VERSION),
+            _ => None,
+        }
+    }
+
     pub fn from_postgres_type(tp: PostgresType, field: &Field) -> Result<Self, ErrorKind> {
         match tp {
             PostgresType::Text => Ok(StringOutputType::Text),
@@ -1246,6 +1716,9 @@ impl StringOutputType {
             PostgresType::Json => Ok(StringOutputType::Json),
             PostgresType::Jsonb => Ok(StringOutputType::Jsonb),
             PostgresType::Numeric => Ok(StringOutputType::Numeric),
+            PostgresType::Name => Ok(StringOutputType::Name),
+            PostgresType::Xml => Ok(StringOutputType::Xml),
+            PostgresType::JsonPath => Ok(StringOutputType::JsonPath),
             other => Err(ErrorKind::EncodingNotSupported {
                 field: field.name().clone(),
                 tp: other,
@@ -1256,6 +1729,9 @@ impl StringOutputType {
                     PostgresType::Json,
                     PostgresType::Jsonb,
                     PostgresType::Numeric,
+                    PostgresType::Name,
+                    PostgresType::Xml,
+                    PostgresType::JsonPath,
                 ],
             }),
         }
@@ -1269,6 +1745,9 @@ impl StringOutputType {
             "json" => Ok(StringOutputType::Json),
             "jsonb" => Ok(StringOutputType::Jsonb),
             "numeric" => Ok(StringOutputType::Numeric),
+            "name" => Ok(StringOutputType::Name),
+            "xml" => Ok(StringOutputType::Xml),
+            "jsonpath" => Ok(StringOutputType::JsonPath),
             _ => Err(ErrorKind::MetadataTypeMismatch {
                 field: field.name().clone(),
                 pg_type: typname.to_string(),
@@ -1285,6 +1764,9 @@ impl StringOutputType {
             StringOutputType::Json => PostgresType::Json,
             StringOutputType::Jsonb => PostgresType::Jsonb,
             StringOutputType::Numeric => PostgresType::Numeric,
+            StringOutputType::Name => PostgresType::Name,
+            StringOutputType::Xml => PostgresType::Xml,
+            StringOutputType::JsonPath => PostgresType::JsonPath,
         }
     }
 }
@@ -1507,6 +1989,13 @@ pub enum EncoderBuilder {
     DurationSecond(DurationSecondEncoderBuilder),
     IntervalMonthDayNano(IntervalMonthDayNanoEncoderBuilder),
     Interval(IntervalEncoderBuilder),
+    TimeTz(TimeTzEncoderBuilder),
+    InternalChar(InternalCharEncoderBuilder),
+    Oid(OidEncoderBuilder),
+    UInt64(UInt64EncoderBuilder),
+    FixedSizeBinary(FixedSizeBinaryEncoderBuilder),
+    Inet(InetEncoderBuilder),
+    Tid(TidEncoderBuilder),
     String(StringEncoderBuilder),
     LargeString(LargeStringEncoderBuilder),
     Binary(BinaryEncoderBuilder),
@@ -1545,12 +2034,25 @@ impl EncoderBuilder {
             }
             _ => StringOutputType::Text,
         };
+        // The Postgres type the field's metadata names, which picks the
+        // encoder when several Postgres types share the field's Arrow type.
+        let metadata_type = field
+            .metadata()
+            .get(PG_TYPE_METADATA_KEY)
+            .and_then(|typname| PostgresType::from_typname(typname, &field).ok());
         let data_type = field.data_type();
         let res = match data_type {
             DataType::Boolean => Self::Boolean(BooleanEncoderBuilder { field }),
+            DataType::UInt8 if metadata_type == Some(PostgresType::InternalChar) => {
+                Self::InternalChar(InternalCharEncoderBuilder { field })
+            }
             DataType::UInt8 => Self::UInt8(UInt8EncoderBuilder { field }),
             DataType::UInt16 => Self::UInt16(UInt16EncoderBuilder { field }),
+            DataType::UInt32 if matches!(metadata_type, Some(PostgresType::Oid(_))) => {
+                Self::Oid(OidEncoderBuilder::new(field)?)
+            }
             DataType::UInt32 => Self::UInt32(UInt32EncoderBuilder { field }),
+            DataType::UInt64 => Self::UInt64(UInt64EncoderBuilder::new(field)?),
             // Note that rust-postgres encodes int8 to CHAR by default
             DataType::Int8 => Self::Int8(Int8EncoderBuilder {
                 field,
@@ -1558,7 +2060,13 @@ impl EncoderBuilder {
             }),
             DataType::Int16 => Self::Int16(Int16EncoderBuilder { field }),
             DataType::Int32 => Self::Int32(Int32EncoderBuilder { field }),
-            DataType::Int64 => Self::Int64(Int64EncoderBuilder { field }),
+            DataType::Int64 => {
+                let output = match metadata_type {
+                    Some(PostgresType::Money) => PostgresType::Money,
+                    _ => PostgresType::Int8,
+                };
+                Self::Int64(Int64EncoderBuilder { field, output })
+            }
             DataType::Float16 => Self::Float16(Float16EncoderBuilder { field }),
             DataType::Float32 => Self::Float32(Float32EncoderBuilder { field }),
             DataType::Float64 => Self::Float64(Float64EncoderBuilder { field }),
@@ -1621,6 +2129,15 @@ impl EncoderBuilder {
             DataType::Struct(fields) if is_interval_struct(fields) => {
                 Self::Interval(IntervalEncoderBuilder { field })
             }
+            DataType::Struct(fields) if is_timetz_struct(fields) => {
+                Self::TimeTz(TimeTzEncoderBuilder { field })
+            }
+            DataType::Struct(fields) if is_inet_struct(fields) => {
+                Self::Inet(InetEncoderBuilder::new(field)?)
+            }
+            DataType::Struct(fields) if is_tid_struct(fields) => {
+                Self::Tid(TidEncoderBuilder { field })
+            }
             DataType::Utf8 => Self::String(StringEncoderBuilder {
                 field,
                 output: string_output,
@@ -1630,8 +2147,9 @@ impl EncoderBuilder {
                 output: string_output,
             }),
             DataType::Binary => Self::Binary(BinaryEncoderBuilder { field }),
-            DataType::LargeBinary | DataType::FixedSizeBinary(_) => {
-                Self::LargeBinary(LargeBinaryEncoderBuilder { field })
+            DataType::LargeBinary => Self::LargeBinary(LargeBinaryEncoderBuilder { field }),
+            DataType::FixedSizeBinary(_) => {
+                Self::FixedSizeBinary(FixedSizeBinaryEncoderBuilder::new(field)?)
             }
             DataType::List(items) => {
                 let levels = list_levels(&field, items)?;

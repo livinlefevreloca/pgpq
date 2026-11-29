@@ -226,9 +226,14 @@ impl_passthrough_encoder_builder!(Int32EncoderBuilder);
 #[derive(Debug)]
 pub struct Int64EncoderBuilder {
     field: Py<PyAny>,
+    output: crate::pg_schema::PostgresType,
     inner: pgpq::encoders::EncoderBuilder,
 }
-impl_passthrough_encoder_builder!(Int64EncoderBuilder);
+impl_passthrough_encoder_builder_variable_output!(
+    Int64EncoderBuilder,
+    pgpq::encoders::Int64EncoderBuilder,
+    pgpq::encoders::EncoderBuilder::Int64
+);
 
 #[pyclass(module = "pgpq._pgpq")]
 #[derive(Debug)]
@@ -347,6 +352,82 @@ pub struct IntervalMonthDayNanoEncoderBuilder {
     inner: pgpq::encoders::EncoderBuilder,
 }
 impl_passthrough_encoder_builder!(IntervalMonthDayNanoEncoderBuilder);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug)]
+pub struct TimeTzEncoderBuilder {
+    field: Py<PyAny>,
+    inner: pgpq::encoders::EncoderBuilder,
+}
+impl_passthrough_encoder_builder!(TimeTzEncoderBuilder);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug)]
+pub struct InternalCharEncoderBuilder {
+    field: Py<PyAny>,
+    inner: pgpq::encoders::EncoderBuilder,
+}
+impl_passthrough_encoder_builder!(InternalCharEncoderBuilder);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug)]
+pub struct TidEncoderBuilder {
+    field: Py<PyAny>,
+    inner: pgpq::encoders::EncoderBuilder,
+}
+impl_passthrough_encoder_builder!(TidEncoderBuilder);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug)]
+pub struct FixedSizeBinaryEncoderBuilder {
+    field: Py<PyAny>,
+    output: crate::pg_schema::PostgresType,
+    inner: pgpq::encoders::EncoderBuilder,
+}
+impl_passthrough_encoder_builder_variable_output!(
+    FixedSizeBinaryEncoderBuilder,
+    pgpq::encoders::FixedSizeBinaryEncoderBuilder,
+    pgpq::encoders::EncoderBuilder::FixedSizeBinary
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug)]
+pub struct OidEncoderBuilder {
+    field: Py<PyAny>,
+    output: crate::pg_schema::PostgresType,
+    inner: pgpq::encoders::EncoderBuilder,
+}
+impl_passthrough_encoder_builder_variable_output!(
+    OidEncoderBuilder,
+    pgpq::encoders::OidEncoderBuilder,
+    pgpq::encoders::EncoderBuilder::Oid
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug)]
+pub struct UInt64EncoderBuilder {
+    field: Py<PyAny>,
+    output: crate::pg_schema::PostgresType,
+    inner: pgpq::encoders::EncoderBuilder,
+}
+impl_passthrough_encoder_builder_variable_output!(
+    UInt64EncoderBuilder,
+    pgpq::encoders::UInt64EncoderBuilder,
+    pgpq::encoders::EncoderBuilder::UInt64
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug)]
+pub struct InetEncoderBuilder {
+    field: Py<PyAny>,
+    output: crate::pg_schema::PostgresType,
+    inner: pgpq::encoders::EncoderBuilder,
+}
+impl_passthrough_encoder_builder_variable_output!(
+    InetEncoderBuilder,
+    pgpq::encoders::InetEncoderBuilder,
+    pgpq::encoders::EncoderBuilder::Inet
+);
 
 #[pyclass(module = "pgpq._pgpq")]
 #[derive(Debug)]
@@ -526,6 +607,13 @@ pub enum EncoderBuilder {
     DurationSecond(DurationSecondEncoderBuilder),
     Interval(IntervalEncoderBuilder),
     IntervalMonthDayNano(IntervalMonthDayNanoEncoderBuilder),
+    TimeTz(TimeTzEncoderBuilder),
+    InternalChar(InternalCharEncoderBuilder),
+    Tid(TidEncoderBuilder),
+    FixedSizeBinary(FixedSizeBinaryEncoderBuilder),
+    Oid(OidEncoderBuilder),
+    UInt64(UInt64EncoderBuilder),
+    Inet(InetEncoderBuilder),
     String(StringEncoderBuilder),
     LargeString(LargeStringEncoderBuilder),
     Binary(BinaryEncoderBuilder),
@@ -565,7 +653,7 @@ impl<'py> FromPyObject<'py> for EncoderBuilder {
         try_extract_encoder!(ob, Int8, Int8EncoderBuilder, with_output);
         try_extract_encoder!(ob, Int16, Int16EncoderBuilder);
         try_extract_encoder!(ob, Int32, Int32EncoderBuilder);
-        try_extract_encoder!(ob, Int64, Int64EncoderBuilder);
+        try_extract_encoder!(ob, Int64, Int64EncoderBuilder, with_output);
         try_extract_encoder!(ob, Float16, Float16EncoderBuilder);
         try_extract_encoder!(ob, Float32, Float32EncoderBuilder);
         try_extract_encoder!(ob, Float64, Float64EncoderBuilder);
@@ -581,6 +669,18 @@ impl<'py> FromPyObject<'py> for EncoderBuilder {
         try_extract_encoder!(ob, DurationSecond, DurationSecondEncoderBuilder);
         try_extract_encoder!(ob, Interval, IntervalEncoderBuilder);
         try_extract_encoder!(ob, IntervalMonthDayNano, IntervalMonthDayNanoEncoderBuilder);
+        try_extract_encoder!(ob, TimeTz, TimeTzEncoderBuilder);
+        try_extract_encoder!(ob, InternalChar, InternalCharEncoderBuilder);
+        try_extract_encoder!(ob, Tid, TidEncoderBuilder);
+        try_extract_encoder!(
+            ob,
+            FixedSizeBinary,
+            FixedSizeBinaryEncoderBuilder,
+            with_output
+        );
+        try_extract_encoder!(ob, Oid, OidEncoderBuilder, with_output);
+        try_extract_encoder!(ob, UInt64, UInt64EncoderBuilder, with_output);
+        try_extract_encoder!(ob, Inet, InetEncoderBuilder, with_output);
         try_extract_encoder!(ob, String, StringEncoderBuilder, with_output);
         try_extract_encoder!(ob, LargeString, LargeStringEncoderBuilder, with_output);
         try_extract_encoder!(ob, Binary, BinaryEncoderBuilder);
@@ -617,6 +717,13 @@ impl crate::utils::PythonRepr for EncoderBuilder {
             EncoderBuilder::DurationSecond(inner) => inner.py_repr(py),
             EncoderBuilder::Interval(inner) => inner.py_repr(py),
             EncoderBuilder::IntervalMonthDayNano(inner) => inner.py_repr(py),
+            EncoderBuilder::TimeTz(inner) => inner.py_repr(py),
+            EncoderBuilder::InternalChar(inner) => inner.py_repr(py),
+            EncoderBuilder::Tid(inner) => inner.py_repr(py),
+            EncoderBuilder::FixedSizeBinary(inner) => inner.py_repr(py),
+            EncoderBuilder::Oid(inner) => inner.py_repr(py),
+            EncoderBuilder::UInt64(inner) => inner.py_repr(py),
+            EncoderBuilder::Inet(inner) => inner.py_repr(py),
             EncoderBuilder::String(inner) => inner.py_repr(py),
             EncoderBuilder::LargeString(inner) => inner.py_repr(py),
             EncoderBuilder::Binary(inner) => inner.py_repr(py),
@@ -686,6 +793,7 @@ impl EncoderBuilder {
             pgpq::encoders::EncoderBuilder::Int64(_) => {
                 EncoderBuilder::Int64(Int64EncoderBuilder {
                     field: field_obj,
+                    output: pg_output_type,
                     inner,
                 })
             }
@@ -779,6 +887,46 @@ impl EncoderBuilder {
                     inner,
                 })
             }
+            pgpq::encoders::EncoderBuilder::TimeTz(_) => {
+                EncoderBuilder::TimeTz(TimeTzEncoderBuilder {
+                    field: field_obj,
+                    inner,
+                })
+            }
+            pgpq::encoders::EncoderBuilder::InternalChar(_) => {
+                EncoderBuilder::InternalChar(InternalCharEncoderBuilder {
+                    field: field_obj,
+                    inner,
+                })
+            }
+            pgpq::encoders::EncoderBuilder::Tid(_) => EncoderBuilder::Tid(TidEncoderBuilder {
+                field: field_obj,
+                inner,
+            }),
+            pgpq::encoders::EncoderBuilder::FixedSizeBinary(_) => {
+                EncoderBuilder::FixedSizeBinary(FixedSizeBinaryEncoderBuilder {
+                    field: field_obj,
+                    output: pg_output_type,
+                    inner,
+                })
+            }
+            pgpq::encoders::EncoderBuilder::Oid(_) => EncoderBuilder::Oid(OidEncoderBuilder {
+                field: field_obj,
+                output: pg_output_type,
+                inner,
+            }),
+            pgpq::encoders::EncoderBuilder::UInt64(_) => {
+                EncoderBuilder::UInt64(UInt64EncoderBuilder {
+                    field: field_obj,
+                    output: pg_output_type,
+                    inner,
+                })
+            }
+            pgpq::encoders::EncoderBuilder::Inet(_) => EncoderBuilder::Inet(InetEncoderBuilder {
+                field: field_obj,
+                output: pg_output_type,
+                inner,
+            }),
             pgpq::encoders::EncoderBuilder::String(_) => {
                 EncoderBuilder::String(StringEncoderBuilder {
                     field: field_obj,
@@ -864,7 +1012,7 @@ impl From<pgpq::encoders::EncoderBuilder> for EncoderBuilder {
                 convert_encoder_builder!(py, inner, value, Int32, Int32EncoderBuilder)
             }
             pgpq::encoders::EncoderBuilder::Int64(inner) => {
-                convert_encoder_builder!(py, inner, value, Int64, Int64EncoderBuilder)
+                convert_encoder_builder!(py, inner, value, Int64, Int64EncoderBuilder, with_output)
             }
             pgpq::encoders::EncoderBuilder::Float16(inner) => {
                 convert_encoder_builder!(py, inner, value, Float16, Float16EncoderBuilder)
@@ -953,6 +1101,41 @@ impl From<pgpq::encoders::EncoderBuilder> for EncoderBuilder {
                     IntervalMonthDayNanoEncoderBuilder
                 )
             }
+            pgpq::encoders::EncoderBuilder::TimeTz(inner) => {
+                convert_encoder_builder!(py, inner, value, TimeTz, TimeTzEncoderBuilder)
+            }
+            pgpq::encoders::EncoderBuilder::InternalChar(inner) => {
+                convert_encoder_builder!(py, inner, value, InternalChar, InternalCharEncoderBuilder)
+            }
+            pgpq::encoders::EncoderBuilder::Tid(inner) => {
+                convert_encoder_builder!(py, inner, value, Tid, TidEncoderBuilder)
+            }
+            pgpq::encoders::EncoderBuilder::FixedSizeBinary(inner) => {
+                convert_encoder_builder!(
+                    py,
+                    inner,
+                    value,
+                    FixedSizeBinary,
+                    FixedSizeBinaryEncoderBuilder,
+                    with_output
+                )
+            }
+            pgpq::encoders::EncoderBuilder::Oid(inner) => {
+                convert_encoder_builder!(py, inner, value, Oid, OidEncoderBuilder, with_output)
+            }
+            pgpq::encoders::EncoderBuilder::UInt64(inner) => {
+                convert_encoder_builder!(
+                    py,
+                    inner,
+                    value,
+                    UInt64,
+                    UInt64EncoderBuilder,
+                    with_output
+                )
+            }
+            pgpq::encoders::EncoderBuilder::Inet(inner) => {
+                convert_encoder_builder!(py, inner, value, Inet, InetEncoderBuilder, with_output)
+            }
             pgpq::encoders::EncoderBuilder::String(inner) => convert_encoder_builder!(
                 py,
                 inner,
@@ -1011,6 +1194,13 @@ impl From<EncoderBuilder> for pgpq::encoders::EncoderBuilder {
             EncoderBuilder::DurationSecond(inner) => inner.inner,
             EncoderBuilder::Interval(inner) => inner.inner,
             EncoderBuilder::IntervalMonthDayNano(inner) => inner.inner,
+            EncoderBuilder::TimeTz(inner) => inner.inner,
+            EncoderBuilder::InternalChar(inner) => inner.inner,
+            EncoderBuilder::Tid(inner) => inner.inner,
+            EncoderBuilder::FixedSizeBinary(inner) => inner.inner,
+            EncoderBuilder::Oid(inner) => inner.inner,
+            EncoderBuilder::UInt64(inner) => inner.inner,
+            EncoderBuilder::Inet(inner) => inner.inner,
             EncoderBuilder::String(inner) => inner.inner,
             EncoderBuilder::LargeString(inner) => inner.inner,
             EncoderBuilder::Binary(inner) => inner.inner,
@@ -1051,6 +1241,13 @@ impl<'py> IntoPyObject<'py> for EncoderBuilder {
             EncoderBuilder::DurationSecond(inner) => Ok(inner.into_pyobject(py)?.into_any()),
             EncoderBuilder::Interval(inner) => Ok(inner.into_pyobject(py)?.into_any()),
             EncoderBuilder::IntervalMonthDayNano(inner) => Ok(inner.into_pyobject(py)?.into_any()),
+            EncoderBuilder::TimeTz(inner) => Ok(inner.into_pyobject(py)?.into_any()),
+            EncoderBuilder::InternalChar(inner) => Ok(inner.into_pyobject(py)?.into_any()),
+            EncoderBuilder::Tid(inner) => Ok(inner.into_pyobject(py)?.into_any()),
+            EncoderBuilder::FixedSizeBinary(inner) => Ok(inner.into_pyobject(py)?.into_any()),
+            EncoderBuilder::Oid(inner) => Ok(inner.into_pyobject(py)?.into_any()),
+            EncoderBuilder::UInt64(inner) => Ok(inner.into_pyobject(py)?.into_any()),
+            EncoderBuilder::Inet(inner) => Ok(inner.into_pyobject(py)?.into_any()),
             EncoderBuilder::String(inner) => Ok(inner.into_pyobject(py)?.into_any()),
             EncoderBuilder::LargeString(inner) => Ok(inner.into_pyobject(py)?.into_any()),
             EncoderBuilder::Binary(inner) => Ok(inner.into_pyobject(py)?.into_any()),
