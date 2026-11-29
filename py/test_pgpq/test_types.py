@@ -3,6 +3,8 @@ a real Postgres: COPY out, decode, Parquet, encode, and COPY back in."""
 
 from __future__ import annotations
 
+import datetime
+
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -296,5 +298,192 @@ def test_nested_empty_lists_load_as_an_empty_array(dbconn: Connection) -> None:
                 copy.write(bytes(data))
             cursor.execute("SELECT v::text FROM arrays")
             assert [v for (v,) in cursor.fetchall()] == ["{}", "{}"]
+    finally:
+        dbconn.rollback()
+
+
+# xid8 and regcollation exist from Postgres 13.
+XID8_MIN_SERVER_VERSION = 130000
+
+
+@pytest.mark.parametrize(
+    "pg_type, values, arrow_type",
+    [
+        ("name", ["pg_class", "a" * 63], pa.string()),
+        # Postgres's binary send drops a default declaration such as
+        # <?xml version='1.0'?>, so a value with one comes back without it.
+        ("xml", ["<a>b</a>", '<a x="1"><b/></a>'], pa.string()),
+        ("jsonpath", ["$.a[*] ? (@ > 1)", "strict $.b"], pa.string()),
+        ("money", ["$1.50", "-$92,233,720,368,547,758.08"], pa.int64()),
+        ("uuid", ["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"], pa.binary(16)),
+        ("macaddr", ["08:00:2b:01:02:03"], pa.binary(6)),
+        ("macaddr8", ["08:00:2b:01:02:03:04:05"], pa.binary(8)),
+        ('"char"', ["a", "Z"], pa.uint8()),
+        ("oid", ["0", "4294967295"], pa.uint32()),
+        ("xid", ["12345"], pa.uint32()),
+        ("cid", ["7"], pa.uint32()),
+        ("regclass", ["pg_class"], pa.uint32()),
+        ("regtype", ["integer"], pa.uint32()),
+        ("regproc", ["now"], pa.uint32()),
+        ("regprocedure", ["now()"], pa.uint32()),
+        ("regoper", ["||/"], pa.uint32()),
+        ("regoperator", ["+(integer,integer)"], pa.uint32()),
+        ("regconfig", ["english"], pa.uint32()),
+        ("regdictionary", ["simple"], pa.uint32()),
+        ("regnamespace", ["pg_catalog"], pa.uint32()),
+        ("regrole", ["pg_monitor"], pa.uint32()),
+        ("pg_lsn", ["16/B374D848", "FFFFFFFF/FFFFFFFF"], pa.uint64()),
+        (
+            "timetz",
+            ["08:00:00+05:30", "23:59:59.999999-12", "00:00:00+00"],
+            pa.struct(
+                [
+                    pa.field("time", pa.time64("us"), nullable=False),
+                    pa.field("utc_offset_seconds", pa.int32(), nullable=False),
+                ]
+            ),
+        ),
+        (
+            "inet",
+            ["192.168.1.5/24", "10.0.0.1", "::1", "2001:db8::ff/64"],
+            pa.struct(
+                [
+                    pa.field("address", pa.string(), nullable=False),
+                    pa.field("netmask_bits", pa.uint8(), nullable=False),
+                ]
+            ),
+        ),
+        (
+            "cidr",
+            ["10.0.0.0/8", "2001:db8::/32"],
+            pa.struct(
+                [
+                    pa.field("address", pa.string(), nullable=False),
+                    pa.field("netmask_bits", pa.uint8(), nullable=False),
+                ]
+            ),
+        ),
+        (
+            "tid",
+            ["(3,7)", "(4294967295,65535)"],
+            pa.struct(
+                [
+                    pa.field("block", pa.uint32(), nullable=False),
+                    pa.field("offset", pa.uint16(), nullable=False),
+                ]
+            ),
+        ),
+    ],
+)
+def test_builtin_type_round_trips(
+    dbconn: Connection,
+    tmp_path: Path,
+    pg_type: str,
+    values: List[str],
+    arrow_type: pa.DataType,
+) -> None:
+    table = round_trip(dbconn, tmp_path, pg_type, [*values, None])
+
+    field = table.schema.field("v")
+    assert field.type == arrow_type
+    assert field.metadata == {b"pg_type": pg_type.strip('"').encode()}
+    assert column_values(table)[-1] is None
+
+
+@pytest.mark.parametrize(
+    "pg_type, values, arrow_type",
+    [
+        ("xid8", ["18446744073709551615"], pa.uint64()),
+        ("regcollation", ['"C"'], pa.uint32()),
+    ],
+)
+def test_builtin_type_from_postgres_13_round_trips(
+    dbconn: Connection,
+    tmp_path: Path,
+    pg_type: str,
+    values: List[str],
+    arrow_type: pa.DataType,
+) -> None:
+    if dbconn.info.server_version < XID8_MIN_SERVER_VERSION:
+        pytest.skip(f"{pg_type} exists from Postgres 13")
+
+    table = round_trip(dbconn, tmp_path, pg_type, [*values, None])
+
+    assert table.schema.field("v").type == arrow_type
+
+
+@pytest.mark.parametrize(
+    "pg_type, values",
+    [
+        ("uuid[]", ["{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,NULL}"]),
+        ("inet[]", ["{192.168.1.5/24,::1}"]),
+        ("timetz[]", ["{08:00:00+05:30,NULL}"]),
+        ("tid[]", ['{"(3,7)","(0,1)"}']),
+        ("money[]", ["{$1.50,-$2.00}"]),
+        ('"char"[]', ["{a,b}"]),
+        ("regclass[]", ["{pg_class,pg_type}"]),
+    ],
+)
+def test_builtin_type_arrays_round_trip(
+    dbconn: Connection, tmp_path: Path, pg_type: str, values: List[str]
+) -> None:
+    round_trip(dbconn, tmp_path, pg_type, [*values, "{}", None])
+
+
+def test_timetz_offset_is_east_of_utc(dbconn: Connection, tmp_path: Path) -> None:
+    table = round_trip(dbconn, tmp_path, "timetz", ["08:00:00+05:30"])
+
+    assert column_values(table) == [
+        {"time": datetime.time(8), "utc_offset_seconds": 19_800}
+    ]
+
+
+def test_inet_address_is_text(dbconn: Connection, tmp_path: Path) -> None:
+    table = round_trip(dbconn, tmp_path, "inet", ["192.168.1.5/24", "::1"])
+
+    assert column_values(table) == [
+        {"address": "192.168.1.5", "netmask_bits": 24},
+        {"address": "::1", "netmask_bits": 128},
+    ]
+
+
+def test_inet_with_an_invalid_address_fails() -> None:
+    inet = pa.array(
+        [{"address": "not an address", "netmask_bits": 24}],
+        type=pa.struct(
+            [
+                pa.field("address", pa.string(), nullable=False),
+                pa.field("netmask_bits", pa.uint8(), nullable=False),
+            ]
+        ),
+    )
+    batch = pa.record_batch({"v": inet})
+    encoder = pgpq.ArrowToPostgresBinaryEncoder(batch.schema)
+    encoder.write_header()
+
+    with pytest.raises(pgpq.EncodeError, match="not an IP address"):
+        encoder.write_batch(batch)
+
+
+def test_uint64_without_metadata_names_its_choices() -> None:
+    schema = pa.schema([pa.field("v", pa.uint64())])
+
+    with pytest.raises(ValueError, match="xid8, pg_lsn"):
+        pgpq.ArrowToPostgresBinaryEncoder(schema)
+
+
+def test_fixed_size_binary_without_metadata_encodes_as_bytea(
+    dbconn: Connection,
+) -> None:
+    batch = pa.record_batch({"v": pa.array([b"\x00\x01\x02"], type=pa.binary(3))})
+    encoder = pgpq.ArrowToPostgresBinaryEncoder(batch.schema)
+    data = encoder.write_header() + encoder.write_batch(batch) + encoder.finish()
+    try:
+        with dbconn.cursor() as cursor:
+            cursor.execute("CREATE TEMP TABLE blobs (v bytea)")
+            with cursor.copy("COPY blobs FROM STDIN WITH (FORMAT binary)") as copy:
+                copy.write(bytes(data))
+            cursor.execute("SELECT v FROM blobs")
+            assert cursor.fetchall() == [(b"\x00\x01\x02",)]
     finally:
         dbconn.rollback()

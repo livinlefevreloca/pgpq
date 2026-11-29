@@ -6,9 +6,10 @@ use arrow_array::builder::GenericByteBuilder;
 use arrow_array::types::GenericBinaryType;
 use arrow_array::{self, new_empty_array, Array, ArrayRef};
 use arrow_array::{
-    BooleanArray, Date32Array, Float32Array, Float64Array, GenericListArray, GenericStringArray,
-    Int16Array, Int32Array, Int64Array, StructArray, Time64MicrosecondArray,
-    TimestampMicrosecondArray,
+    BooleanArray, Date32Array, FixedSizeBinaryArray, Float32Array, Float64Array, GenericListArray,
+    GenericStringArray, Int16Array, Int32Array, Int64Array, StringArray, StructArray,
+    Time64MicrosecondArray, TimestampMicrosecondArray, UInt16Array, UInt32Array, UInt64Array,
+    UInt8Array,
 };
 use arrow_schema::DataType;
 use std::sync::Arc;
@@ -20,9 +21,15 @@ use crate::encoders::{
     TIMESTAMP_INFINITY, TIMESTAMP_NEG_INFINITY,
 };
 use crate::error::ErrorKind;
+use crate::inet::{inet_fields, PgInet};
 use crate::interval::{interval_fields, PgInterval, INTERVAL_SIZE};
 use crate::numeric::numeric_to_string;
-use crate::pg_schema::{Column, PostgresSchema, PostgresType, MAX_ARRAY_DIMENSIONS};
+use crate::pg_schema::{
+    Column, PostgresSchema, PostgresType, MACADDR8_SIZE, MACADDR_SIZE, MAX_ARRAY_DIMENSIONS,
+    UUID_SIZE,
+};
+use crate::tid::{tid_fields, PgTid, TID_SIZE};
+use crate::timetz::{timetz_fields, PgTimeTz, TIMETZ_SIZE};
 
 /// Trait defining the methods needed to decode a Postgres type into an Arrow array
 pub(crate) trait Decoder {
@@ -44,11 +51,7 @@ macro_rules! impl_decode {
                     return Err(ErrorKind::IncompleteData);
                 }
 
-                let data = buf.consume_into_vec_n(field_size as usize)?;
-                //
-                // Unwrap is safe here because have checked the field size is the expected size
-                // above
-                let value = $transform(data.try_into().unwrap());
+                let value = $transform(buf.consume_array()?);
                 self.arr.push(Some(value));
 
                 Ok(())
@@ -84,11 +87,7 @@ macro_rules! impl_decode_fallible {
                     return Err(ErrorKind::IncompleteData);
                 }
 
-                let data = buf.consume_into_vec_n(field_size as usize)?;
-
-                // Unwrap is safe here because have checked the field size is the expected size
-                // above
-                match $transform(data.try_into().unwrap()) {
+                match $transform(buf.consume_array()?) {
                     Ok(v) => self.arr.push(Some(v)),
                     Err(e) => {
                         // If the error is a decode error, return a decode error with the name of the field
@@ -359,6 +358,210 @@ impl_decode!(
     i64::from_be_bytes,
     Time64MicrosecondArray
 );
+
+#[derive(Debug)]
+pub struct UInt8Decoder {
+    name: String,
+    arr: Vec<Option<u8>>,
+}
+
+impl_decode!(UInt8Decoder, 1, u8::from_be_bytes, UInt8Array);
+
+#[derive(Debug)]
+pub struct UInt32Decoder {
+    name: String,
+    arr: Vec<Option<u32>>,
+}
+
+impl_decode!(UInt32Decoder, 4, u32::from_be_bytes, UInt32Array);
+
+#[derive(Debug)]
+pub struct UInt64Decoder {
+    name: String,
+    arr: Vec<Option<u64>>,
+}
+
+impl_decode!(UInt64Decoder, 8, u64::from_be_bytes, UInt64Array);
+
+/// Decodes a fixed-size binary type, such as uuid, of N bytes.
+#[derive(Debug)]
+pub struct FixedSizeBinaryDecoder<const N: usize> {
+    name: String,
+    arr: Vec<Option<[u8; N]>>,
+}
+
+impl<const N: usize> Decoder for FixedSizeBinaryDecoder<N> {
+    fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
+        let field_size = buf.consume_into_u32()?;
+        if field_size == u32::MAX {
+            self.arr.push(None);
+            return Ok(());
+        }
+
+        if field_size as usize != N {
+            return Err(ErrorKind::IncompleteData);
+        }
+
+        self.arr.push(Some(buf.consume_array()?));
+        Ok(())
+    }
+
+    fn name(&self) -> String {
+        self.name.to_string()
+    }
+
+    fn finish(&mut self, column_len: usize) -> ArrayRef {
+        self.arr.resize(column_len, None);
+        // Taking the values resets the decoder for the next batch.
+        let values = std::mem::take(&mut self.arr);
+        // A null value's slot holds zeros under the null.
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.unwrap_or([0; N]))
+            .collect();
+        Arc::new(FixedSizeBinaryArray::new(
+            N as i32,
+            bytes.into(),
+            null_buffer(&values),
+        )) as ArrayRef
+    }
+}
+
+/// Decodes a timetz column into a struct of the local time and its UTC offset.
+#[derive(Debug)]
+pub struct TimeTzDecoder {
+    name: String,
+    arr: Vec<Option<PgTimeTz>>,
+}
+
+impl Decoder for TimeTzDecoder {
+    fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
+        let field_size = buf.consume_into_u32()?;
+        if field_size == u32::MAX {
+            self.arr.push(None);
+            return Ok(());
+        }
+
+        if field_size as usize != TIMETZ_SIZE {
+            return Err(ErrorKind::IncompleteData);
+        }
+
+        self.arr.push(Some(PgTimeTz::decode(buf.consume_array()?)));
+        Ok(())
+    }
+
+    fn name(&self) -> String {
+        self.name.to_string()
+    }
+
+    fn finish(&mut self, column_len: usize) -> ArrayRef {
+        self.arr.resize(column_len, None);
+        // Taking the values resets the decoder for the next batch.
+        let values = std::mem::take(&mut self.arr);
+        let parts: Vec<PgTimeTz> = values.iter().map(|v| v.unwrap_or_default()).collect();
+        let time = Time64MicrosecondArray::from_iter_values(parts.iter().map(|p| p.microseconds));
+        let offset = Int32Array::from_iter_values(parts.iter().map(|p| p.utc_offset_seconds));
+
+        Arc::new(StructArray::new(
+            timetz_fields(),
+            vec![Arc::new(time), Arc::new(offset)],
+            null_buffer(&values),
+        )) as ArrayRef
+    }
+}
+
+/// Decodes a tid column into a struct of its block and offset.
+#[derive(Debug)]
+pub struct TidDecoder {
+    name: String,
+    arr: Vec<Option<PgTid>>,
+}
+
+impl Decoder for TidDecoder {
+    fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
+        let field_size = buf.consume_into_u32()?;
+        if field_size == u32::MAX {
+            self.arr.push(None);
+            return Ok(());
+        }
+
+        if field_size as usize != TID_SIZE {
+            return Err(ErrorKind::IncompleteData);
+        }
+
+        self.arr.push(Some(PgTid::decode(buf.consume_array()?)));
+        Ok(())
+    }
+
+    fn name(&self) -> String {
+        self.name.to_string()
+    }
+
+    fn finish(&mut self, column_len: usize) -> ArrayRef {
+        self.arr.resize(column_len, None);
+        // Taking the values resets the decoder for the next batch.
+        let values = std::mem::take(&mut self.arr);
+        let parts: Vec<PgTid> = values.iter().map(|v| v.unwrap_or_default()).collect();
+        let block = UInt32Array::from_iter_values(parts.iter().map(|p| p.block));
+        let offset = UInt16Array::from_iter_values(parts.iter().map(|p| p.offset));
+
+        Arc::new(StructArray::new(
+            tid_fields(),
+            vec![Arc::new(block), Arc::new(offset)],
+            null_buffer(&values),
+        )) as ArrayRef
+    }
+}
+
+/// Decodes an inet or cidr column into a struct of the address as text and
+/// the netmask length.
+#[derive(Debug)]
+pub struct InetDecoder {
+    name: String,
+    arr: Vec<Option<PgInet>>,
+}
+
+impl Decoder for InetDecoder {
+    fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
+        let field_size = buf.consume_into_u32()?;
+        if field_size == u32::MAX {
+            self.arr.push(None);
+            return Ok(());
+        }
+
+        let data = buf.consume_into_vec_n(field_size as usize)?;
+        let inet = PgInet::decode(&data).map_err(|reason| ErrorKind::Decode {
+            reason,
+            name: self.name.clone(),
+        })?;
+        self.arr.push(Some(inet));
+        Ok(())
+    }
+
+    fn name(&self) -> String {
+        self.name.to_string()
+    }
+
+    fn finish(&mut self, column_len: usize) -> ArrayRef {
+        self.arr.resize(column_len, None);
+        // Taking the values resets the decoder for the next batch.
+        let values = std::mem::take(&mut self.arr);
+        // A null value's slot holds an empty address under the struct's null.
+        let address = StringArray::from_iter_values(
+            values
+                .iter()
+                .map(|v| v.map_or_else(String::new, |inet| inet.address.to_string())),
+        );
+        let netmask_bits =
+            UInt8Array::from_iter_values(values.iter().map(|v| v.map_or(0, |i| i.netmask_bits)));
+
+        Arc::new(StructArray::new(
+            inet_fields(),
+            vec![Arc::new(address), Arc::new(netmask_bits)],
+            null_buffer(&values),
+        )) as ArrayRef
+    }
+}
 
 /// Decodes an interval column into a struct of months, days and microseconds.
 #[derive(Debug)]
@@ -634,6 +837,15 @@ pub enum PostgresDecoder {
     Date32(Date32Decoder),
     Time64Microsecond(Time64MicrosecondDecoder),
     Interval(IntervalDecoder),
+    TimeTz(TimeTzDecoder),
+    UInt8(UInt8Decoder),
+    UInt32(UInt32Decoder),
+    UInt64(UInt64Decoder),
+    Uuid(FixedSizeBinaryDecoder<{ UUID_SIZE as usize }>),
+    MacAddr(FixedSizeBinaryDecoder<{ MACADDR_SIZE as usize }>),
+    MacAddr8(FixedSizeBinaryDecoder<{ MACADDR8_SIZE as usize }>),
+    Inet(InetDecoder),
+    Tid(TidDecoder),
     String(StringDecoder),
     Binary(BinaryDecoder),
     Jsonb(JsonbDecoder),
@@ -704,14 +916,57 @@ impl PostgresDecoder {
                 name: name.to_string(),
                 arr: vec![],
             }),
+            PostgresType::TimeTz => PostgresDecoder::TimeTz(TimeTzDecoder {
+                name: name.to_string(),
+                arr: vec![],
+            }),
+            PostgresType::Money => PostgresDecoder::Int64(Int64Decoder {
+                name: name.to_string(),
+                arr: vec![],
+            }),
+            PostgresType::InternalChar => PostgresDecoder::UInt8(UInt8Decoder {
+                name: name.to_string(),
+                arr: vec![],
+            }),
+            PostgresType::Oid(_) => PostgresDecoder::UInt32(UInt32Decoder {
+                name: name.to_string(),
+                arr: vec![],
+            }),
+            PostgresType::Xid8 | PostgresType::PgLsn => PostgresDecoder::UInt64(UInt64Decoder {
+                name: name.to_string(),
+                arr: vec![],
+            }),
+            PostgresType::Uuid => PostgresDecoder::Uuid(FixedSizeBinaryDecoder {
+                name: name.to_string(),
+                arr: vec![],
+            }),
+            PostgresType::MacAddr => PostgresDecoder::MacAddr(FixedSizeBinaryDecoder {
+                name: name.to_string(),
+                arr: vec![],
+            }),
+            PostgresType::MacAddr8 => PostgresDecoder::MacAddr8(FixedSizeBinaryDecoder {
+                name: name.to_string(),
+                arr: vec![],
+            }),
+            PostgresType::Inet | PostgresType::Cidr => PostgresDecoder::Inet(InetDecoder {
+                name: name.to_string(),
+                arr: vec![],
+            }),
+            PostgresType::Tid => PostgresDecoder::Tid(TidDecoder {
+                name: name.to_string(),
+                arr: vec![],
+            }),
             PostgresType::Text
             | PostgresType::Char
             | PostgresType::Varchar
+            | PostgresType::Name
+            | PostgresType::Xml
             | PostgresType::Json => PostgresDecoder::String(StringDecoder {
                 name: name.to_string(),
                 arr: vec![],
             }),
-            PostgresType::Jsonb => PostgresDecoder::Jsonb(JsonbDecoder {
+            // jsonpath, like jsonb, is its text after a version byte.
+            PostgresType::Jsonb | PostgresType::JsonPath => PostgresDecoder::Jsonb(JsonbDecoder {
                 name: name.to_string(),
                 arr: vec![],
             }),
@@ -764,6 +1019,15 @@ impl PostgresDecoder {
             PostgresDecoder::Date32(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::Time64Microsecond(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::Interval(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::TimeTz(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::UInt8(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::UInt32(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::UInt64(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Uuid(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::MacAddr(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::MacAddr8(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Inet(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Tid(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::String(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::Binary(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::Jsonb(ref mut decoder) => decoder.decode(buf),
@@ -786,6 +1050,15 @@ impl PostgresDecoder {
             PostgresDecoder::Date32(ref decoder) => decoder.name(),
             PostgresDecoder::Time64Microsecond(ref decoder) => decoder.name(),
             PostgresDecoder::Interval(ref decoder) => decoder.name(),
+            PostgresDecoder::TimeTz(ref decoder) => decoder.name(),
+            PostgresDecoder::UInt8(ref decoder) => decoder.name(),
+            PostgresDecoder::UInt32(ref decoder) => decoder.name(),
+            PostgresDecoder::UInt64(ref decoder) => decoder.name(),
+            PostgresDecoder::Uuid(ref decoder) => decoder.name(),
+            PostgresDecoder::MacAddr(ref decoder) => decoder.name(),
+            PostgresDecoder::MacAddr8(ref decoder) => decoder.name(),
+            PostgresDecoder::Inet(ref decoder) => decoder.name(),
+            PostgresDecoder::Tid(ref decoder) => decoder.name(),
             PostgresDecoder::String(ref decoder) => decoder.name(),
             PostgresDecoder::Binary(ref decoder) => decoder.name(),
             PostgresDecoder::Jsonb(ref decoder) => decoder.name(),
@@ -807,6 +1080,15 @@ impl PostgresDecoder {
             PostgresDecoder::Date32(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::Time64Microsecond(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::Interval(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::TimeTz(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::UInt8(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::UInt32(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::UInt64(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Uuid(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::MacAddr(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::MacAddr8(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Inet(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Tid(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::String(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::Binary(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::Jsonb(ref mut decoder) => decoder.finish(column_len),

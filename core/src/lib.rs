@@ -11,9 +11,13 @@ mod buffer_view;
 pub mod decoders;
 pub mod encoders;
 pub mod error;
+mod inet;
 mod interval;
 mod numeric;
 pub mod pg_schema;
+mod struct_fields;
+mod tid;
+mod timetz;
 
 use crate::buffer_view::BufferView;
 use crate::decoders::{create_decoders, PostgresDecoder};

@@ -1,4 +1,4 @@
-use arrow_schema::{ArrowError, DataType};
+use arrow_schema::{ArrowError, DataType, Field};
 use thiserror::Error;
 
 use crate::pg_schema::PostgresType;
@@ -123,6 +123,26 @@ impl ErrorKind {
             tp: tp.clone(),
             msg: msg.to_string(),
         }
+    }
+
+    /// A field whose Arrow type has no default Postgres type, and whose
+    /// metadata names none of the ones it can be written as.
+    pub(crate) fn unsupported_metadata_output(
+        field: &Field,
+        allowed: &[PostgresType],
+    ) -> ErrorKind {
+        ErrorKind::type_unsupported(
+            field.name(),
+            field.data_type(),
+            &format!(
+                "its pg_type metadata must name one of {}",
+                allowed
+                    .iter()
+                    .filter_map(PostgresType::typname)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )
     }
 
     pub(crate) fn unsupported_encoding(

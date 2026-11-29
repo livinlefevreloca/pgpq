@@ -60,6 +60,90 @@ class TimestampTz:
 class Interval:
     def ddl(self) -> str | None: ...
 
+class TimeTz:
+    def ddl(self) -> str | None: ...
+
+class Name:
+    def ddl(self) -> str | None: ...
+
+class Xml:
+    def ddl(self) -> str | None: ...
+
+class JsonPath:
+    def ddl(self) -> str | None: ...
+
+class Money:
+    def ddl(self) -> str | None: ...
+
+class Uuid:
+    def ddl(self) -> str | None: ...
+
+class MacAddr:
+    def ddl(self) -> str | None: ...
+
+class MacAddr8:
+    def ddl(self) -> str | None: ...
+
+class InternalChar:
+    def ddl(self) -> str | None: ...
+
+class Oid:
+    def ddl(self) -> str | None: ...
+
+class Xid:
+    def ddl(self) -> str | None: ...
+
+class Cid:
+    def ddl(self) -> str | None: ...
+
+class RegClass:
+    def ddl(self) -> str | None: ...
+
+class RegCollation:
+    def ddl(self) -> str | None: ...
+
+class RegConfig:
+    def ddl(self) -> str | None: ...
+
+class RegDictionary:
+    def ddl(self) -> str | None: ...
+
+class RegNamespace:
+    def ddl(self) -> str | None: ...
+
+class RegOper:
+    def ddl(self) -> str | None: ...
+
+class RegOperator:
+    def ddl(self) -> str | None: ...
+
+class RegProc:
+    def ddl(self) -> str | None: ...
+
+class RegProcedure:
+    def ddl(self) -> str | None: ...
+
+class RegRole:
+    def ddl(self) -> str | None: ...
+
+class RegType:
+    def ddl(self) -> str | None: ...
+
+class Xid8:
+    def ddl(self) -> str | None: ...
+
+class PgLsn:
+    def ddl(self) -> str | None: ...
+
+class Inet:
+    def ddl(self) -> str | None: ...
+
+class Cidr:
+    def ddl(self) -> str | None: ...
+
+class Tid:
+    def ddl(self) -> str | None: ...
+
 class List:
     def __init__(self, __type: Column) -> None: ...
     def ddl(self) -> str | None: ...
@@ -103,6 +187,34 @@ PostgresType = Union[
     Timestamp,
     TimestampTz,
     Interval,
+    TimeTz,
+    Name,
+    Xml,
+    JsonPath,
+    Money,
+    Uuid,
+    MacAddr,
+    MacAddr8,
+    InternalChar,
+    Oid,
+    Xid,
+    Cid,
+    RegClass,
+    RegCollation,
+    RegConfig,
+    RegDictionary,
+    RegNamespace,
+    RegOper,
+    RegOperator,
+    RegProc,
+    RegProcedure,
+    RegRole,
+    RegType,
+    Xid8,
+    PgLsn,
+    Inet,
+    Cidr,
+    Tid,
     List,
 ]
 
@@ -172,6 +284,10 @@ class Int32EncoderBuilder:
 
 class Int64EncoderBuilder:
     def __init__(self, field: pyarrow.Field) -> None: ...
+    @classmethod
+    def new_with_output(
+        cls, field: pyarrow.Field, output: Int8 | Money
+    ) -> Int64EncoderBuilder: ...
 
 class Float16EncoderBuilder:
     def __init__(self, field: pyarrow.Field) -> None: ...
@@ -214,6 +330,60 @@ class DurationSecondEncoderBuilder:
 
 class IntervalEncoderBuilder:
     def __init__(self, field: pyarrow.Field) -> None: ...
+
+class TimeTzEncoderBuilder:
+    def __init__(self, field: pyarrow.Field) -> None: ...
+
+class InternalCharEncoderBuilder:
+    def __init__(self, field: pyarrow.Field) -> None: ...
+
+class TidEncoderBuilder:
+    def __init__(self, field: pyarrow.Field) -> None: ...
+
+class FixedSizeBinaryEncoderBuilder:
+    def __init__(self, field: pyarrow.Field) -> None: ...
+    @classmethod
+    def new_with_output(
+        cls, field: pyarrow.Field, output: Bytea | Uuid | MacAddr | MacAddr8
+    ) -> FixedSizeBinaryEncoderBuilder: ...
+
+class OidEncoderBuilder:
+    def __init__(self, field: pyarrow.Field) -> None: ...
+    @classmethod
+    def new_with_output(
+        cls,
+        field: pyarrow.Field,
+        output: (
+            Oid
+            | Xid
+            | Cid
+            | RegClass
+            | RegCollation
+            | RegConfig
+            | RegDictionary
+            | RegNamespace
+            | RegOper
+            | RegOperator
+            | RegProc
+            | RegProcedure
+            | RegRole
+            | RegType
+        ),
+    ) -> OidEncoderBuilder: ...
+
+class UInt64EncoderBuilder:
+    def __init__(self, field: pyarrow.Field) -> None: ...
+    @classmethod
+    def new_with_output(
+        cls, field: pyarrow.Field, output: Xid8 | PgLsn
+    ) -> UInt64EncoderBuilder: ...
+
+class InetEncoderBuilder:
+    def __init__(self, field: pyarrow.Field) -> None: ...
+    @classmethod
+    def new_with_output(
+        cls, field: pyarrow.Field, output: Inet | Cidr
+    ) -> InetEncoderBuilder: ...
 
 class IntervalMonthDayNanoEncoderBuilder:
     def __init__(self, field: pyarrow.Field) -> None: ...
@@ -275,6 +445,13 @@ EncoderBuilder = (
     | DurationMillisecondEncoderBuilder
     | DurationSecondEncoderBuilder
     | IntervalEncoderBuilder
+    | TimeTzEncoderBuilder
+    | InternalCharEncoderBuilder
+    | TidEncoderBuilder
+    | FixedSizeBinaryEncoderBuilder
+    | OidEncoderBuilder
+    | UInt64EncoderBuilder
+    | InetEncoderBuilder
     | IntervalMonthDayNanoEncoderBuilder
     | StringEncoderBuilder
     | LargeStringEncoderBuilder
