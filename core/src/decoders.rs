@@ -1,6 +1,6 @@
 #![allow(clippy::redundant_closure_call)]
 
-use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
+use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::compute::concat;
 use arrow_array::builder::GenericByteBuilder;
 use arrow_array::types::GenericBinaryType;
@@ -10,13 +10,14 @@ use arrow_array::{
     Int16Array, Int32Array, Int64Array, StructArray, Time64MicrosecondArray,
     TimestampMicrosecondArray,
 };
-use arrow_schema::{DataType, FieldRef};
+use arrow_schema::DataType;
 use std::sync::Arc;
 
+use crate::array::{ArrayHeader, ArrayShape, ListLevels};
 use crate::buffer_view::BufferView;
 use crate::encoders::{
-    ARRAY_LOWER_BOUND, DATE_INFINITY, DATE_NEG_INFINITY, PG_BASE_DATE_OFFSET,
-    PG_BASE_TIMESTAMP_OFFSET_US, TIMESTAMP_INFINITY, TIMESTAMP_NEG_INFINITY,
+    DATE_INFINITY, DATE_NEG_INFINITY, PG_BASE_DATE_OFFSET, PG_BASE_TIMESTAMP_OFFSET_US,
+    TIMESTAMP_INFINITY, TIMESTAMP_NEG_INFINITY,
 };
 use crate::error::ErrorKind;
 use crate::interval::{interval_fields, PgInterval, INTERVAL_SIZE};
@@ -378,10 +379,8 @@ impl Decoder for IntervalDecoder {
             return Err(ErrorKind::IncompleteData);
         }
 
-        let data = buf.consume_into_vec_n(INTERVAL_SIZE)?;
-        // The length was checked against INTERVAL_SIZE above, so try_into cannot fail.
         self.arr
-            .push(Some(PgInterval::decode(data.try_into().unwrap())));
+            .push(Some(PgInterval::decode(buf.consume_array()?)));
         Ok(())
     }
 
@@ -394,24 +393,15 @@ impl Decoder for IntervalDecoder {
         // Taking the values resets the decoder for the next batch.
         let intervals = std::mem::take(&mut self.arr);
 
-        // A null interval's parts are zero under the struct's null.
-        let months =
-            Int32Array::from_iter_values(intervals.iter().map(|i| i.map_or(0, |i| i.months)));
-        let days = Int32Array::from_iter_values(intervals.iter().map(|i| i.map_or(0, |i| i.days)));
-        let microseconds =
-            Int64Array::from_iter_values(intervals.iter().map(|i| i.map_or(0, |i| i.microseconds)));
-
-        let validity: Vec<bool> = intervals.iter().map(Option::is_some).collect();
-        let nulls = if validity.iter().all(|valid| *valid) {
-            None
-        } else {
-            Some(NullBuffer::from(BooleanBuffer::from(validity)))
-        };
+        let parts: Vec<PgInterval> = intervals.iter().map(|i| i.unwrap_or_default()).collect();
+        let months = Int32Array::from_iter_values(parts.iter().map(|part| part.months));
+        let days = Int32Array::from_iter_values(parts.iter().map(|part| part.days));
+        let microseconds = Int64Array::from_iter_values(parts.iter().map(|part| part.microseconds));
 
         Arc::new(StructArray::new(
             interval_fields(),
             vec![Arc::new(months), Arc::new(days), Arc::new(microseconds)],
-            nulls,
+            null_buffer(&intervals),
         )) as ArrayRef
     }
 }
@@ -520,9 +510,7 @@ impl_decode_variable_size!(
 #[derive(Debug)]
 pub struct ArrayDecoder {
     name: String,
-    /// The column's element field, then the element field of each level of
-    /// list below it. The last is the field of the array's elements.
-    level_fields: Vec<FieldRef>,
+    levels: ListLevels,
     arr: Vec<Option<ArrayRef>>,
     inner: Box<PostgresDecoder>,
 }
@@ -537,10 +525,11 @@ impl ArrayDecoder {
 
     /// Wraps a row's elements in one level of lists for each dimension after
     /// the first, so the result holds one item per index of the first.
-    fn nest(&self, elements: ArrayRef, lengths: &[usize]) -> ArrayRef {
+    fn nest(&self, elements: ArrayRef, shape: &ArrayShape) -> ArrayRef {
         let mut nested = elements;
         // The innermost dimension is wrapped first, in the field of its elements.
-        for (length, field) in lengths[1..].iter().zip(&self.level_fields[1..]).rev() {
+        let levels = shape.inner_lengths().iter().zip(self.levels.inner());
+        for (length, field) in levels.rev() {
             let lists = nested.len() / length;
             let offsets: Vec<i32> = (0..=lists).map(|list| (list * length) as i32).collect();
             nested = Arc::new(GenericListArray::new(
@@ -562,97 +551,58 @@ impl Decoder for ArrayDecoder {
             return Ok(());
         }
 
-        let ndim = buf.consume_into_u32()? as usize;
-        let _flags = buf.consume_into_u32()?;
-        let _elemtype = buf.consume_into_u32()?;
+        let header = ArrayHeader::decode(buf, &self.name)?;
 
-        // An empty array has no dimensions, and so no elements.
-        if ndim == 0 {
+        // An empty array has no elements to nest. Postgres sends one with no
+        // dimensions, so its dimensions cannot be checked against the schema's.
+        if header.shape.is_empty() {
             self.arr
-                .push(Some(new_empty_array(self.level_fields[0].data_type())));
+                .push(Some(new_empty_array(self.levels.outer().data_type())));
             return Ok(());
         }
 
         // The schema fixes the nesting depth, and Arrow cannot hold a row of another.
-        if ndim != self.level_fields.len() {
+        if header.shape.dimensions() != self.levels.dimensions() {
             return Err(self.invalid(format!(
-                "a row has an array of {ndim} dimensions but the schema declares {}",
-                self.level_fields.len()
+                "a row has an array of {} dimensions but the schema declares {}",
+                header.shape.dimensions(),
+                self.levels.dimensions()
             )));
         }
 
-        let mut lengths = Vec::with_capacity(ndim);
-        for _ in 0..ndim {
-            lengths.push(buf.consume_into_u32()? as usize);
-            let lower_bound = buf.consume_into_u32()? as i32;
-
-            // An array such as '[0:2]={1,2,3}' starts at another index, which a list cannot hold.
-            if lower_bound != ARRAY_LOWER_BOUND {
-                return Err(self.invalid(format!(
-                    "an array starts at index {lower_bound} rather than {ARRAY_LOWER_BOUND}"
-                )));
-            }
-        }
-
-        let nitems = lengths.iter().product::<usize>();
-
-        // Postgres sends an empty array with no dimensions, but a zero-length
-        // dimension holds no elements either, and has no lists to nest.
-        if nitems == 0 {
-            self.arr
-                .push(Some(new_empty_array(self.level_fields[0].data_type())));
-            return Ok(());
-        }
-
+        let nitems = header.shape.element_count();
         for _ in 0..nitems {
             self.inner.decode(buf)?;
         }
         let elements = self.inner.finish(nitems);
-        self.arr.push(Some(self.nest(elements, &lengths)));
+        self.arr.push(Some(self.nest(elements, &header.shape)));
 
         Ok(())
     }
 
     fn finish(&mut self, _column_len: usize) -> ArrayRef {
         let rows = std::mem::take(&mut self.arr);
+        let nulls = null_buffer(&rows);
 
-        let element_field = &self.level_fields[0];
-        let mut offsets = vec![0i32];
-        let mut validity = Vec::with_capacity(rows.len());
-        let mut elements: Vec<ArrayRef> = vec![];
-        for row in rows {
-            let end = *offsets.last().unwrap();
-            match row {
-                None => {
-                    offsets.push(end);
-                    validity.push(false);
-                }
-                Some(array) => {
-                    offsets.push(end + array.len() as i32);
-                    validity.push(true);
-                    elements.push(array);
-                }
-            }
-        }
+        // A null row takes no items, so its offset repeats the one before it.
+        let offsets: OffsetBuffer<i32> = OffsetBuffer::from_lengths(
+            rows.iter()
+                .map(|row| row.as_ref().map_or(0, |items| items.len())),
+        );
+        let elements: Vec<ArrayRef> = rows.into_iter().flatten().collect();
 
         // concat needs at least one array, and a batch whose rows are all null
         // or empty has none.
         let values = if elements.is_empty() {
-            new_empty_array(element_field.data_type())
+            new_empty_array(self.levels.outer().data_type())
         } else {
             let element_refs: Vec<&dyn Array> = elements.iter().map(|a| a.as_ref()).collect();
             concat(&element_refs).unwrap()
         };
 
-        let nulls = if validity.iter().all(|valid| *valid) {
-            None
-        } else {
-            Some(NullBuffer::from(BooleanBuffer::from(validity)))
-        };
-
         Arc::new(GenericListArray::new(
-            element_field.clone(),
-            OffsetBuffer::new(offsets.into()),
+            self.levels.outer().clone(),
+            offsets,
             values,
             nulls,
         )) as ArrayRef
@@ -663,16 +613,10 @@ impl Decoder for ArrayDecoder {
     }
 }
 
-/// The element field of a list type and of each list nested in it, outermost
-/// first.
-fn list_level_fields(data_type: &DataType) -> Vec<FieldRef> {
-    let mut fields = vec![];
-    let mut level = data_type;
-    while let DataType::List(field) = level {
-        fields.push(field.clone());
-        level = field.data_type();
-    }
-    fields
+/// The null buffer of a column's values, or None when none is null.
+fn null_buffer<T>(values: &[Option<T>]) -> Option<NullBuffer> {
+    let has_nulls = !values.iter().all(Option::is_some);
+    has_nulls.then(|| values.iter().map(Option::is_some).collect())
 }
 
 //
@@ -776,22 +720,25 @@ impl PostgresDecoder {
                 arr: vec![],
             }),
             PostgresType::List(_) => {
-                let level_fields = list_level_fields(&DataType::from(column.data_type.clone()));
-                if level_fields.len() > MAX_ARRAY_DIMENSIONS {
+                // A List type always has levels.
+                let levels = ListLevels::of(&DataType::from(column.data_type.clone()))
+                    .expect("an array's Arrow type is a List");
+                if levels.dimensions() > MAX_ARRAY_DIMENSIONS {
                     return Err(ErrorKind::InvalidArrayDimensions {
                         column: name.to_string(),
-                        dimensions: level_fields.len(),
+                        dimensions: levels.dimensions(),
                         reason: "an array has 1 to 6 dimensions".to_string(),
                     });
                 }
-                // Every level holds lists until the last, so the schema's array has an element.
-                let element = column.data_type.array_element().unwrap();
-                let element_name = level_fields.last().unwrap().name().clone();
+                let element = column
+                    .data_type
+                    .array_element()
+                    .expect("an array has an element type");
                 PostgresDecoder::List(ArrayDecoder {
                     name: name.to_string(),
-                    level_fields,
+                    inner: Box::new(PostgresDecoder::new(levels.element().name(), element)?),
+                    levels,
                     arr: vec![],
-                    inner: Box::new(PostgresDecoder::new(&element_name, element)?),
                 })
             }
             PostgresType::Null => {

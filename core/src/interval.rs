@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use arrow_array::types::IntervalMonthDayNano;
 use arrow_schema::{DataType, Field, Fields};
-use bytes::{BufMut, BytesMut};
+use bytes::{Buf, BufMut, BytesMut};
 
 use crate::error::ErrorKind;
 
@@ -46,7 +46,10 @@ pub(crate) fn is_interval_struct(fields: &Fields) -> bool {
 /// no fixed length. Its 'infinity' and '-infinity', from Postgres 17, have
 /// every part at its largest or smallest value, and the struct holds them as
 /// they are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The default, every part 0, fills a null interval's slot under the
+/// struct's null.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PgInterval {
     pub microseconds: i64,
     pub days: i32,
@@ -79,11 +82,11 @@ impl PgInterval {
 
     /// Reads an interval from its binary format.
     pub(crate) fn decode(bytes: [u8; INTERVAL_SIZE]) -> Self {
-        // Each range is a fixed slice of a fixed-size array, so try_into cannot fail.
+        let mut bytes = &bytes[..];
         Self {
-            microseconds: i64::from_be_bytes(bytes[..8].try_into().unwrap()),
-            days: i32::from_be_bytes(bytes[8..12].try_into().unwrap()),
-            months: i32::from_be_bytes(bytes[12..].try_into().unwrap()),
+            microseconds: bytes.get_i64(),
+            days: bytes.get_i32(),
+            months: bytes.get_i32(),
         }
     }
 

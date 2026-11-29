@@ -7,6 +7,7 @@ use bytes::{BufMut, BytesMut};
 use enum_dispatch::enum_dispatch;
 use std::{any::type_name, convert::identity, sync::Arc};
 
+use crate::array::{ArrayHeader, ArrayShape, ListLevels};
 use crate::error::ErrorKind;
 use crate::interval::{
     is_interval_struct, PgInterval, DAYS_FIELD, INTERVAL_SIZE, MICROSECONDS_FIELD, MONTHS_FIELD,
@@ -261,10 +262,6 @@ pub(crate) const TIMESTAMP_NEG_INFINITY: i64 = i64::MIN;
 /// same way as the timestamp infinities.
 pub(crate) const DATE_INFINITY: i32 = i32::MAX;
 pub(crate) const DATE_NEG_INFINITY: i32 = i32::MIN;
-
-/// The first index of every array dimension pgpq reads or writes. Postgres
-/// arrays start at 1 unless written with explicit bounds, such as '[0:2]={1,2,3}'.
-pub(crate) const ARRAY_LOWER_BOUND: i32 = 1;
 
 /// Whether an Arrow timestamp, in any unit, stands for a Postgres infinity.
 #[inline(always)]
@@ -631,7 +628,7 @@ pub struct GenericListEncoder<'a, T: OffsetSizeTrait> {
     field: String,
     /// The encoder of the array's elements, below every level of nesting.
     inner_encoder_builder: Arc<EncoderBuilder>,
-    dimensions: usize,
+    levels: ListLevels,
 }
 
 impl<'a, T: OffsetSizeTrait> Encode for GenericListEncoder<'a, T> {
@@ -639,22 +636,18 @@ impl<'a, T: OffsetSizeTrait> Encode for GenericListEncoder<'a, T> {
         if self.arr.is_null(row) {
             buf.put_i32(-1);
         } else {
-            let (lengths, elements) =
-                array_shape(self.arr.value(row), self.dimensions, &self.field)?;
-            let inner_encoder = self.inner_encoder_builder.try_new(&elements)?;
+            let value = ArrayValue::from_list(self.arr.value(row), &self.levels, &self.field)?;
+            let elements = &value.elements;
+            let inner_encoder = self.inner_encoder_builder.try_new(elements)?;
 
             let base_idx = buf.len();
             buf.put_i32(0); // the total number of bytes this element takes up, insert later
-            buf.put_i32(lengths.len() as i32);
-            buf.put_i32((elements.null_count() != 0) as i32); // nulls flag, true if any item is null
-            let inner_tp_oid = self.inner_encoder_builder.schema().data_type.oid().unwrap();
-            buf.put_i32(inner_tp_oid as i32);
-            for length in &lengths {
-                let length = i32::try_from(*length)
-                    .map_err(|_| ErrorKind::field_too_large(&self.field, *length))?;
-                buf.put_i32(length);
-                buf.put_i32(ARRAY_LOWER_BOUND);
-            }
+            let header = ArrayHeader {
+                shape: value.shape,
+                has_nulls: elements.null_count() != 0,
+                element_oid: self.inner_encoder_builder.schema().data_type.oid().unwrap(),
+            };
+            header.encode(buf, &self.field)?;
 
             for inner_row in 0..elements.len() {
                 inner_encoder.encode(inner_row, buf)?;
@@ -673,8 +666,8 @@ impl<'a, T: OffsetSizeTrait> Encode for GenericListEncoder<'a, T> {
         let mut total = 0;
         for row in 0..self.arr.len() {
             if !self.arr.is_null(row) {
-                let (_, elements) = array_shape(self.arr.value(row), self.dimensions, &self.field)?;
-                let inner_encoder = self.inner_encoder_builder.try_new(&elements)?;
+                let value = ArrayValue::from_list(self.arr.value(row), &self.levels, &self.field)?;
+                let inner_encoder = self.inner_encoder_builder.try_new(&value.elements)?;
                 let size = inner_encoder.size_hint()?;
                 total += size;
             }
@@ -683,74 +676,92 @@ impl<'a, T: OffsetSizeTrait> Encode for GenericListEncoder<'a, T> {
     }
 }
 
-/// The length of each dimension of one array value, and its elements in
+/// One array value of a list column: its shape, and its elements in
 /// row-major order, the order Postgres writes them in.
-///
-/// Postgres arrays are rectangular, so the lists at one depth must all have
-/// the same length, and none of the lists below the top may be null.
-fn array_shape(
-    value: ArrayRef,
-    dimensions: usize,
-    field: &str,
-) -> Result<(Vec<usize>, ArrayRef), ErrorKind> {
-    let mut lengths = vec![value.len()];
-    let mut level = value;
-    for _ in 1..dimensions {
-        // A null list inside an array, such as [[1, 2], null], has no Postgres form.
-        if level.null_count() > 0 {
-            return Err(ErrorKind::Encode {
-                reason: format!("field {field} has a null list inside an array"),
-            });
-        }
+struct ArrayValue {
+    shape: ArrayShape,
+    elements: ArrayRef,
+}
 
-        let (sublist_lengths, elements) = match level.data_type() {
-            DataType::List(_) => sublists(level.as_list::<i32>()),
-            DataType::LargeList(_) => sublists(level.as_list::<i64>()),
-            other => return Err(ErrorKind::mismatched_column_type(field, "a list", other)),
-        };
-        let length = sublist_lengths.first().copied().unwrap_or(0);
+impl ArrayValue {
+    /// The array in one row of a list column, with a dimension per level.
+    ///
+    /// Postgres arrays are rectangular, so the lists at one depth must all
+    /// have the same length, and none of the lists below the top may be null.
+    fn from_list(value: ArrayRef, levels: &ListLevels, field: &str) -> Result<Self, ErrorKind> {
+        let mut lengths = vec![value.len()];
+        let mut level = value;
+        for _ in levels.inner() {
+            // A null list inside an array, such as [[1, 2], null], has no Postgres form.
+            if level.null_count() > 0 {
+                return Err(ErrorKind::Encode {
+                    reason: format!("field {field} has a null list inside an array"),
+                });
+            }
 
-        // A ragged array, such as [[1, 2], [3]], has no Postgres form.
-        if sublist_lengths.iter().any(|sublist| *sublist != length) {
-            return Err(ErrorKind::Encode {
+            let sublists = match level.data_type() {
+                DataType::List(_) => Sublists::of(level.as_list::<i32>()),
+                DataType::LargeList(_) => Sublists::of(level.as_list::<i64>()),
+                other => return Err(ErrorKind::mismatched_column_type(field, "a list", other)),
+            };
+
+            // A ragged array, such as [[1, 2], [3]], has no Postgres form.
+            let length = sublists.common_length().ok_or_else(|| ErrorKind::Encode {
                 reason: format!(
                     "field {field} has lists of different lengths at one depth of an array"
                 ),
-            });
+            })?;
+
+            lengths.push(length);
+            level = sublists.values;
         }
-
-        lengths.push(length);
-        level = elements;
+        Ok(Self {
+            shape: ArrayShape::new(lengths),
+            elements: level,
+        })
     }
-    Ok((lengths, level))
 }
 
-/// The length of each list in a list array, and the elements they cover.
-fn sublists<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> (Vec<usize>, ArrayRef) {
-    let offsets = list.value_offsets();
-    let lengths = offsets
-        .windows(2)
-        .map(|pair| (pair[1] - pair[0]).as_usize())
-        .collect();
-    // A sliced list array's offsets need not start at 0.
-    let start = offsets[0].as_usize();
-    let end = offsets[offsets.len() - 1].as_usize();
-    (lengths, list.values().slice(start, end - start))
+/// The lists of a list array, and the values they cover.
+struct Sublists {
+    lengths: Vec<usize>,
+    values: ArrayRef,
 }
 
-/// The number of dimensions of a list field, and the field of its elements,
-/// found by following nested lists down from the list's element field.
-fn list_dimensions(field: &Field, element: &Arc<Field>) -> Result<(usize, Arc<Field>), ErrorKind> {
-    let mut dimensions = 1;
-    let mut element = element.clone();
-    while let DataType::List(inner) | DataType::LargeList(inner) = element.data_type() {
-        let inner = inner.clone();
-        dimensions += 1;
-        element = inner;
+impl Sublists {
+    fn of<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> Self {
+        let offsets = list.value_offsets();
+        let lengths = offsets
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).as_usize())
+            .collect();
+        // A sliced list array's offsets need not start at 0.
+        let start = offsets[0].as_usize();
+        let end = offsets[offsets.len() - 1].as_usize();
+        Self {
+            lengths,
+            values: list.values().slice(start, end - start),
+        }
     }
+
+    /// The length every list has, or None when the lengths differ. No lists
+    /// share a length of 0.
+    fn common_length(&self) -> Option<usize> {
+        let length = self.lengths.first().copied().unwrap_or(0);
+        self.lengths
+            .iter()
+            .all(|sublist| *sublist == length)
+            .then_some(length)
+    }
+}
+
+/// The levels of a list field from its item field down, checked against
+/// Postgres's limit on dimensions.
+fn list_levels(field: &Field, items: &Arc<Field>) -> Result<ListLevels, ErrorKind> {
+    let levels = ListLevels::below(items.clone());
 
     // Postgres rejects an array of more dimensions than this.
-    if dimensions > MAX_ARRAY_DIMENSIONS {
+    if levels.dimensions() > MAX_ARRAY_DIMENSIONS {
         return Err(ErrorKind::type_unsupported(
             field.name(),
             field.data_type(),
@@ -758,7 +769,7 @@ fn list_dimensions(field: &Field, element: &Arc<Field>) -> Result<(usize, Arc<Fi
         ));
     }
 
-    Ok((dimensions, element))
+    Ok(levels)
 }
 
 type ListEncoder<'a> = GenericListEncoder<'a, i32>;
@@ -1378,13 +1389,12 @@ macro_rules! impl_list_encoder_builder {
     ($struct_name:ident, $enum_name:expr, $encoder_name:ident) => {
         impl $struct_name {
             pub fn new(field: Arc<Field>) -> Result<Self, ErrorKind> {
-                let element = Self::element(&field)?;
-                let (dimensions, element) = list_dimensions(&field, &element)?;
-                let inner_encoder_builder = EncoderBuilder::try_new(element)?;
+                let levels = list_levels(&field, &Self::items(&field)?)?;
+                let inner_encoder_builder = EncoderBuilder::try_new(levels.element().clone())?;
                 Ok(Self {
                     field,
                     inner_encoder_builder: Arc::new(inner_encoder_builder),
-                    dimensions,
+                    levels,
                 })
             }
             /// A builder that encodes the array's elements, below every level
@@ -1393,15 +1403,15 @@ macro_rules! impl_list_encoder_builder {
                 field: Arc<Field>,
                 inner_encoder_builder: EncoderBuilder,
             ) -> Result<Self, ErrorKind> {
-                let element = Self::element(&field)?;
-                let (dimensions, _) = list_dimensions(&field, &element)?;
+                let levels = list_levels(&field, &Self::items(&field)?)?;
                 Ok(Self {
                     field,
                     inner_encoder_builder: Arc::new(inner_encoder_builder),
-                    dimensions,
+                    levels,
                 })
             }
-            fn element(field: &Field) -> Result<Arc<Field>, ErrorKind> {
+            /// The field of the items of a list field's outermost list.
+            fn items(field: &Field) -> Result<Arc<Field>, ErrorKind> {
                 match field.data_type() {
                     DataType::List(element)
                     | DataType::LargeList(element)
@@ -1423,12 +1433,12 @@ macro_rules! impl_list_encoder_builder {
                     arr,
                     field,
                     inner_encoder_builder,
-                    dimensions: self.dimensions,
+                    levels: self.levels.clone(),
                 }))
             }
             fn schema(&self) -> Column {
                 let mut column = self.inner_encoder_builder.schema();
-                for _ in 0..self.dimensions {
+                for _ in 0..self.levels.dimensions() {
                     column = Column {
                         data_type: PostgresType::List(("".to_string(), Box::new(column))),
                         nullable: true,
@@ -1454,7 +1464,7 @@ macro_rules! impl_list_encoder_builder {
 pub struct ListEncoderBuilder {
     field: Arc<Field>,
     inner_encoder_builder: Arc<EncoderBuilder>,
-    dimensions: usize,
+    levels: ListLevels,
 }
 
 impl_list_encoder_builder!(ListEncoderBuilder, Encoder::List, ListEncoder);
@@ -1463,7 +1473,7 @@ impl_list_encoder_builder!(ListEncoderBuilder, Encoder::List, ListEncoder);
 pub struct LargeListEncoderBuilder {
     field: Arc<Field>,
     inner_encoder_builder: Arc<EncoderBuilder>,
-    dimensions: usize,
+    levels: ListLevels,
 }
 impl_list_encoder_builder!(
     LargeListEncoderBuilder,
@@ -1623,20 +1633,20 @@ impl EncoderBuilder {
             DataType::LargeBinary | DataType::FixedSizeBinary(_) => {
                 Self::LargeBinary(LargeBinaryEncoderBuilder { field })
             }
-            DataType::List(element) => {
-                let (dimensions, element) = list_dimensions(&field, element)?;
+            DataType::List(items) => {
+                let levels = list_levels(&field, items)?;
                 Self::List(ListEncoderBuilder {
+                    inner_encoder_builder: Arc::new(Self::try_new(levels.element().clone())?),
                     field,
-                    inner_encoder_builder: Arc::new(Self::try_new(element)?),
-                    dimensions,
+                    levels,
                 })
             }
-            DataType::LargeList(element) | DataType::FixedSizeList(element, _) => {
-                let (dimensions, element) = list_dimensions(&field, element)?;
+            DataType::LargeList(items) | DataType::FixedSizeList(items, _) => {
+                let levels = list_levels(&field, items)?;
                 Self::LargeList(LargeListEncoderBuilder {
+                    inner_encoder_builder: Arc::new(Self::try_new(levels.element().clone())?),
                     field,
-                    inner_encoder_builder: Arc::new(Self::try_new(element)?),
-                    dimensions,
+                    levels,
                 })
             }
             _ => {

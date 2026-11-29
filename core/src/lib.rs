@@ -6,6 +6,7 @@ use arrow_schema::{Fields, Schema, SchemaRef};
 use bytes::{Buf, BufMut, BytesMut};
 use error::ErrorKind;
 
+mod array;
 mod buffer_view;
 pub mod decoders;
 pub mod encoders;
