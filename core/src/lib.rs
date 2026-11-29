@@ -8,7 +8,7 @@ use error::ErrorKind;
 
 mod array;
 mod buffer_view;
-pub mod decoders;
+pub(crate) mod decoders;
 pub mod encoders;
 pub mod error;
 mod inet;

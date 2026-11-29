@@ -1,5 +1,3 @@
-#![allow(clippy::redundant_closure_call)]
-
 use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::compute::concat;
 use arrow_array::builder::GenericByteBuilder;
@@ -22,14 +20,14 @@ use crate::encoders::{
 };
 use crate::error::ErrorKind;
 use crate::inet::{inet_fields, PgInet};
-use crate::interval::{interval_fields, PgInterval};
+use crate::interval::{interval_fields, PgInterval, INTERVAL_SIZE};
 use crate::numeric::numeric_to_string;
 use crate::pg_schema::{
     Column, PostgresSchema, PostgresType, MACADDR8_SIZE, MACADDR_SIZE, MAX_ARRAY_DIMENSIONS,
     UUID_SIZE,
 };
-use crate::tid::{tid_fields, PgTid};
-use crate::timetz::{timetz_fields, PgTimeTz};
+use crate::tid::{tid_fields, PgTid, TID_SIZE};
+use crate::timetz::{timetz_fields, PgTimeTz, TIMETZ_SIZE};
 
 /// Trait defining the methods needed to decode a Postgres type into an Arrow array
 pub(crate) trait Decoder {
@@ -38,55 +36,72 @@ pub(crate) trait Decoder {
     fn name(&self) -> String;
 }
 
-macro_rules! impl_decode {
-    ($struct_name:ident, $transform:expr, $array_kind:ident) => {
-        impl Decoder for $struct_name {
-            fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-                self.arr.push(buf.consume_fixed_field()?.map($transform));
-                Ok(())
-            }
-
-            fn name(&self) -> String {
-                self.name.to_string()
-            }
-
-            fn finish(&mut self, column_len: usize) -> ArrayRef {
-                self.arr.resize(column_len, None);
-                // Taking the values resets the decoder for the next batch.
-                let data = std::mem::take(&mut self.arr);
-                let array = Arc::new($array_kind::from(data));
-                array as ArrayRef
-            }
-        }
-    };
+/// Bytes of a fixed size that one field holds.
+pub(crate) trait FixedBytes: Sized {
+    /// Consumes a field: its bytes, or None for a null. A field of another
+    /// size is an error.
+    fn consume(buf: &mut BufferView) -> Result<Option<Self>, ErrorKind>;
 }
 
-macro_rules! impl_decode_fallible {
-    ($struct_name:ident, $transform:expr, $array_kind:ident) => {
-        impl Decoder for $struct_name {
-            fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-                let value = buf
-                    .consume_fixed_field()?
-                    .map($transform)
-                    .transpose()
-                    .map_err(|e| e.in_column(&self.name))?;
-                self.arr.push(value);
-                Ok(())
-            }
+impl<const N: usize> FixedBytes for [u8; N] {
+    fn consume(buf: &mut BufferView) -> Result<Option<Self>, ErrorKind> {
+        buf.consume_fixed_field()
+    }
+}
 
-            fn name(&self) -> String {
-                self.name.to_string()
-            }
+/// A Postgres type of fixed size, and the Arrow array its values make.
+///
+/// Bytes is the type's size as a type, such as [u8; 8], so a decoder reads
+/// exactly that many bytes for each field, and convert takes exactly those.
+pub(crate) trait FixedSizeType: std::fmt::Debug {
+    type Bytes: FixedBytes;
+    type Value: Clone + std::fmt::Debug;
 
-            fn finish(&mut self, column_len: usize) -> ArrayRef {
-                self.arr.resize(column_len, None);
-                // Taking the values resets the decoder for the next batch.
-                let data = std::mem::take(&mut self.arr);
-                let array = Arc::new($array_kind::from(data));
-                array as ArrayRef
-            }
+    /// The value that a non-null field's bytes hold.
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind>;
+
+    /// The Arrow array of one batch's values.
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef;
+}
+
+/// Decodes a column of a fixed-size type. The type sets how many bytes each
+/// field holds, what they decode to, and the Arrow array they make.
+#[derive(Debug)]
+pub(crate) struct FixedSizeDecoder<T: FixedSizeType> {
+    name: String,
+    pg_type: T,
+    arr: Vec<Option<T::Value>>,
+}
+
+impl<T: FixedSizeType> FixedSizeDecoder<T> {
+    fn new(name: &str, pg_type: T) -> Self {
+        Self {
+            name: name.to_string(),
+            pg_type,
+            arr: vec![],
         }
-    };
+    }
+}
+
+impl<T: FixedSizeType> Decoder for FixedSizeDecoder<T> {
+    fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
+        let value = T::Bytes::consume(buf)?
+            .map(T::convert)
+            .transpose()
+            .map_err(|e| e.in_column(&self.name))?;
+        self.arr.push(value);
+        Ok(())
+    }
+
+    fn name(&self) -> String {
+        self.name.to_string()
+    }
+
+    fn finish(&mut self, column_len: usize) -> ArrayRef {
+        self.arr.resize(column_len, None);
+        // Taking the values resets the decoder for the next batch.
+        self.pg_type.to_array(std::mem::take(&mut self.arr))
+    }
 }
 
 macro_rules! impl_decode_variable_size {
@@ -126,54 +141,175 @@ macro_rules! impl_decode_variable_size {
     };
 }
 
-#[allow(dead_code)]
+/// bool, one byte that is 1 for true.
 #[derive(Debug)]
-pub struct BooleanDecoder {
-    name: String,
-    arr: Vec<Option<bool>>,
+pub(crate) struct Bool;
+
+impl FixedSizeType for Bool {
+    type Bytes = [u8; 1];
+    type Value = bool;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(bytes[0] == 1)
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        Arc::new(BooleanArray::from(values))
+    }
 }
 
-impl_decode!(BooleanDecoder, |b: [u8; 1]| b[0] == 1, BooleanArray);
-
+/// int2.
 #[derive(Debug)]
-pub struct Int16Decoder {
-    name: String,
-    arr: Vec<Option<i16>>,
+pub(crate) struct Int2;
+
+impl FixedSizeType for Int2 {
+    type Bytes = [u8; 2];
+    type Value = i16;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(i16::from_be_bytes(bytes))
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        Arc::new(Int16Array::from(values))
+    }
 }
 
-impl_decode!(Int16Decoder, i16::from_be_bytes, Int16Array);
-
+/// int4.
 #[derive(Debug)]
-pub struct Int32Decoder {
-    name: String,
-    arr: Vec<Option<i32>>,
+pub(crate) struct Int4;
+
+impl FixedSizeType for Int4 {
+    type Bytes = [u8; 4];
+    type Value = i32;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(i32::from_be_bytes(bytes))
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        Arc::new(Int32Array::from(values))
+    }
 }
 
-impl_decode!(Int32Decoder, i32::from_be_bytes, Int32Array);
-
+/// int8, and money, which is int8 cents.
 #[derive(Debug)]
-pub struct Int64Decoder {
-    name: String,
-    arr: Vec<Option<i64>>,
+pub(crate) struct Int8;
+
+impl FixedSizeType for Int8 {
+    type Bytes = [u8; 8];
+    type Value = i64;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(i64::from_be_bytes(bytes))
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        Arc::new(Int64Array::from(values))
+    }
 }
 
-impl_decode!(Int64Decoder, i64::from_be_bytes, Int64Array);
-
+/// float4.
 #[derive(Debug)]
-pub struct Float32Decoder {
-    name: String,
-    arr: Vec<Option<f32>>,
+pub(crate) struct Float4;
+
+impl FixedSizeType for Float4 {
+    type Bytes = [u8; 4];
+    type Value = f32;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(f32::from_be_bytes(bytes))
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        Arc::new(Float32Array::from(values))
+    }
 }
 
-impl_decode!(Float32Decoder, f32::from_be_bytes, Float32Array);
-
+/// float8.
 #[derive(Debug)]
-pub struct Float64Decoder {
-    name: String,
-    arr: Vec<Option<f64>>,
+pub(crate) struct Float8;
+
+impl FixedSizeType for Float8 {
+    type Bytes = [u8; 8];
+    type Value = f64;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(f64::from_be_bytes(bytes))
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        Arc::new(Float64Array::from(values))
+    }
 }
 
-impl_decode!(Float64Decoder, f64::from_be_bytes, Float64Array);
+/// time, in microseconds since midnight.
+#[derive(Debug)]
+pub(crate) struct Time;
+
+impl FixedSizeType for Time {
+    type Bytes = [u8; 8];
+    type Value = i64;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(i64::from_be_bytes(bytes))
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        Arc::new(Time64MicrosecondArray::from(values))
+    }
+}
+
+/// The single-byte "char" type.
+#[derive(Debug)]
+pub(crate) struct InternalChar;
+
+impl FixedSizeType for InternalChar {
+    type Bytes = [u8; 1];
+    type Value = u8;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(bytes[0])
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        Arc::new(UInt8Array::from(values))
+    }
+}
+
+/// oid, xid, cid and the reg* types, which share one format.
+#[derive(Debug)]
+pub(crate) struct Oid;
+
+impl FixedSizeType for Oid {
+    type Bytes = [u8; 4];
+    type Value = u32;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(u32::from_be_bytes(bytes))
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        Arc::new(UInt32Array::from(values))
+    }
+}
+
+/// xid8 and pg_lsn, which share one format.
+#[derive(Debug)]
+pub(crate) struct UInt64;
+
+impl FixedSizeType for UInt64 {
+    type Bytes = [u8; 8];
+    type Value = u64;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(u64::from_be_bytes(bytes))
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        Arc::new(UInt64Array::from(values))
+    }
+}
 
 /// Convert Postgres timestamps (microseconds since 2000-01-01) to Arrow timestamps (mircroseconds since 1970-01-01)
 #[inline(always)]
@@ -204,53 +340,39 @@ fn convert_pg_timestamp_to_arrow_timestamp_microseconds(
     Ok(arrow_timestamp_us)
 }
 
+/// timestamp, in microseconds since Arrow's epoch.
 #[derive(Debug)]
-pub struct TimestampMicrosecondDecoder {
-    name: String,
-    arr: Vec<Option<i64>>,
+pub(crate) struct Timestamp;
+
+impl FixedSizeType for Timestamp {
+    type Bytes = [u8; 8];
+    type Value = i64;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        convert_pg_timestamp_to_arrow_timestamp_microseconds(i64::from_be_bytes(bytes))
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        Arc::new(TimestampMicrosecondArray::from(values))
+    }
 }
 
-impl_decode_fallible!(
-    TimestampMicrosecondDecoder,
-    |b| {
-        let timestamp_us = i64::from_be_bytes(b);
-        convert_pg_timestamp_to_arrow_timestamp_microseconds(timestamp_us)
-    },
-    TimestampMicrosecondArray
-);
-
+/// timestamptz, in microseconds since Arrow's epoch, labeled with a time zone.
 #[derive(Debug)]
-pub struct TimestampTzMicrosecondDecoder {
-    name: String,
-    arr: Vec<Option<i64>>,
+pub(crate) struct TimestampTz {
     timezone: String,
 }
 
-impl Decoder for TimestampTzMicrosecondDecoder {
-    fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-        let value = buf
-            .consume_fixed_field()?
-            .map(|bytes| {
-                convert_pg_timestamp_to_arrow_timestamp_microseconds(i64::from_be_bytes(bytes))
-            })
-            .transpose()
-            .map_err(|e| e.in_column(&self.name))?;
-        self.arr.push(value);
-        Ok(())
+impl FixedSizeType for TimestampTz {
+    type Bytes = [u8; 8];
+    type Value = i64;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        convert_pg_timestamp_to_arrow_timestamp_microseconds(i64::from_be_bytes(bytes))
     }
 
-    fn name(&self) -> String {
-        self.name.to_string()
-    }
-
-    fn finish(&mut self, column_len: usize) -> ArrayRef {
-        self.arr.resize(column_len, None);
-        // Taking the values resets the decoder for the next batch.
-        let data = std::mem::take(&mut self.arr);
-        let array = Arc::new(
-            TimestampMicrosecondArray::from(data).with_timezone(self.timezone.to_string()),
-        );
-        array as ArrayRef
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        Arc::new(TimestampMicrosecondArray::from(values).with_timezone(self.timezone.to_string()))
     }
 }
 
@@ -269,78 +391,36 @@ fn convert_pg_date_to_arrow_date(date: i32) -> Result<i32, ErrorKind> {
     })
 }
 
+/// date, in days since Arrow's epoch.
 #[derive(Debug)]
-pub struct Date32Decoder {
-    name: String,
-    arr: Vec<Option<i32>>,
-}
+pub(crate) struct Date;
 
-impl_decode_fallible!(
-    Date32Decoder,
-    |b| {
-        let date = i32::from_be_bytes(b);
-        convert_pg_date_to_arrow_date(date)
-    },
-    Date32Array
-);
+impl FixedSizeType for Date {
+    type Bytes = [u8; 4];
+    type Value = i32;
 
-#[derive(Debug)]
-pub struct Time64MicrosecondDecoder {
-    name: String,
-    arr: Vec<Option<i64>>,
-}
-
-impl_decode!(
-    Time64MicrosecondDecoder,
-    i64::from_be_bytes,
-    Time64MicrosecondArray
-);
-
-#[derive(Debug)]
-pub struct UInt8Decoder {
-    name: String,
-    arr: Vec<Option<u8>>,
-}
-
-impl_decode!(UInt8Decoder, u8::from_be_bytes, UInt8Array);
-
-#[derive(Debug)]
-pub struct UInt32Decoder {
-    name: String,
-    arr: Vec<Option<u32>>,
-}
-
-impl_decode!(UInt32Decoder, u32::from_be_bytes, UInt32Array);
-
-#[derive(Debug)]
-pub struct UInt64Decoder {
-    name: String,
-    arr: Vec<Option<u64>>,
-}
-
-impl_decode!(UInt64Decoder, u64::from_be_bytes, UInt64Array);
-
-/// Decodes a fixed-size binary type, such as uuid, of N bytes.
-#[derive(Debug)]
-pub struct FixedSizeBinaryDecoder<const N: usize> {
-    name: String,
-    arr: Vec<Option<[u8; N]>>,
-}
-
-impl<const N: usize> Decoder for FixedSizeBinaryDecoder<N> {
-    fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-        self.arr.push(buf.consume_fixed_field()?);
-        Ok(())
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        convert_pg_date_to_arrow_date(i32::from_be_bytes(bytes))
     }
 
-    fn name(&self) -> String {
-        self.name.to_string()
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        Arc::new(Date32Array::from(values))
+    }
+}
+
+/// A fixed-size binary type of N bytes, such as uuid.
+#[derive(Debug)]
+pub(crate) struct FixedSizeBinary<const N: usize>;
+
+impl<const N: usize> FixedSizeType for FixedSizeBinary<N> {
+    type Bytes = [u8; N];
+    type Value = [u8; N];
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(bytes)
     }
 
-    fn finish(&mut self, column_len: usize) -> ArrayRef {
-        self.arr.resize(column_len, None);
-        // Taking the values resets the decoder for the next batch.
-        let values = std::mem::take(&mut self.arr);
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
         // A null value's slot holds zeros under the null.
         let bytes: Vec<u8> = values
             .iter()
@@ -350,74 +430,80 @@ impl<const N: usize> Decoder for FixedSizeBinaryDecoder<N> {
             N as i32,
             bytes.into(),
             null_buffer(&values),
-        )) as ArrayRef
+        ))
     }
 }
 
-/// Decodes a timetz column into a struct of the local time and its UTC offset.
+/// timetz, as a struct of the local time and its UTC offset.
 #[derive(Debug)]
-pub struct TimeTzDecoder {
-    name: String,
-    arr: Vec<Option<PgTimeTz>>,
-}
+pub(crate) struct TimeTz;
 
-impl Decoder for TimeTzDecoder {
-    fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-        self.arr
-            .push(buf.consume_fixed_field()?.map(PgTimeTz::decode));
-        Ok(())
+impl FixedSizeType for TimeTz {
+    type Bytes = [u8; TIMETZ_SIZE];
+    type Value = PgTimeTz;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(PgTimeTz::decode(bytes))
     }
 
-    fn name(&self) -> String {
-        self.name.to_string()
-    }
-
-    fn finish(&mut self, column_len: usize) -> ArrayRef {
-        self.arr.resize(column_len, None);
-        // Taking the values resets the decoder for the next batch.
-        let values = std::mem::take(&mut self.arr);
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
         let parts: Vec<PgTimeTz> = values.iter().map(|v| v.unwrap_or_default()).collect();
         let time = Time64MicrosecondArray::from_iter_values(parts.iter().map(|p| p.microseconds));
         let offset = Int32Array::from_iter_values(parts.iter().map(|p| p.utc_offset_seconds));
-
         Arc::new(StructArray::new(
             timetz_fields(),
             vec![Arc::new(time), Arc::new(offset)],
             null_buffer(&values),
-        )) as ArrayRef
+        ))
     }
 }
 
-/// Decodes a tid column into a struct of its block and offset.
+/// tid, as a struct of its block and offset.
 #[derive(Debug)]
-pub struct TidDecoder {
-    name: String,
-    arr: Vec<Option<PgTid>>,
-}
+pub(crate) struct Tid;
 
-impl Decoder for TidDecoder {
-    fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-        self.arr.push(buf.consume_fixed_field()?.map(PgTid::decode));
-        Ok(())
+impl FixedSizeType for Tid {
+    type Bytes = [u8; TID_SIZE];
+    type Value = PgTid;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(PgTid::decode(bytes))
     }
 
-    fn name(&self) -> String {
-        self.name.to_string()
-    }
-
-    fn finish(&mut self, column_len: usize) -> ArrayRef {
-        self.arr.resize(column_len, None);
-        // Taking the values resets the decoder for the next batch.
-        let values = std::mem::take(&mut self.arr);
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
         let parts: Vec<PgTid> = values.iter().map(|v| v.unwrap_or_default()).collect();
         let block = UInt32Array::from_iter_values(parts.iter().map(|p| p.block));
         let offset = UInt16Array::from_iter_values(parts.iter().map(|p| p.offset));
-
         Arc::new(StructArray::new(
             tid_fields(),
             vec![Arc::new(block), Arc::new(offset)],
             null_buffer(&values),
-        )) as ArrayRef
+        ))
+    }
+}
+
+/// interval, as a struct of months, days and microseconds.
+#[derive(Debug)]
+pub(crate) struct Interval;
+
+impl FixedSizeType for Interval {
+    type Bytes = [u8; INTERVAL_SIZE];
+    type Value = PgInterval;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(PgInterval::decode(bytes))
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        let parts: Vec<PgInterval> = values.iter().map(|v| v.unwrap_or_default()).collect();
+        let months = Int32Array::from_iter_values(parts.iter().map(|p| p.months));
+        let days = Int32Array::from_iter_values(parts.iter().map(|p| p.days));
+        let microseconds = Int64Array::from_iter_values(parts.iter().map(|p| p.microseconds));
+        Arc::new(StructArray::new(
+            interval_fields(),
+            vec![Arc::new(months), Arc::new(days), Arc::new(microseconds)],
+            null_buffer(&values),
+        ))
     }
 }
 
@@ -464,42 +550,6 @@ impl Decoder for InetDecoder {
             inet_fields(),
             vec![Arc::new(address), Arc::new(netmask_bits)],
             null_buffer(&values),
-        )) as ArrayRef
-    }
-}
-
-/// Decodes an interval column into a struct of months, days and microseconds.
-#[derive(Debug)]
-pub struct IntervalDecoder {
-    name: String,
-    arr: Vec<Option<PgInterval>>,
-}
-
-impl Decoder for IntervalDecoder {
-    fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-        self.arr
-            .push(buf.consume_fixed_field()?.map(PgInterval::decode));
-        Ok(())
-    }
-
-    fn name(&self) -> String {
-        self.name.to_string()
-    }
-
-    fn finish(&mut self, column_len: usize) -> ArrayRef {
-        self.arr.resize(column_len, None);
-        // Taking the values resets the decoder for the next batch.
-        let intervals = std::mem::take(&mut self.arr);
-
-        let parts: Vec<PgInterval> = intervals.iter().map(|i| i.unwrap_or_default()).collect();
-        let months = Int32Array::from_iter_values(parts.iter().map(|part| part.months));
-        let days = Int32Array::from_iter_values(parts.iter().map(|part| part.days));
-        let microseconds = Int64Array::from_iter_values(parts.iter().map(|part| part.microseconds));
-
-        Arc::new(StructArray::new(
-            interval_fields(),
-            vec![Arc::new(months), Arc::new(days), Arc::new(microseconds)],
-            null_buffer(&intervals),
         )) as ArrayRef
     }
 }
@@ -710,30 +760,30 @@ fn null_buffer<T>(values: &[Option<T>]) -> Option<NullBuffer> {
     has_nulls.then(|| values.iter().map(Option::is_some).collect())
 }
 
-//
+/// The decoder of one column, by the Postgres type it reads.
 #[derive(Debug)]
-pub enum PostgresDecoder {
-    Boolean(BooleanDecoder),
-    Int16(Int16Decoder),
-    Int32(Int32Decoder),
-    Int64(Int64Decoder),
-    Float32(Float32Decoder),
-    Float64(Float64Decoder),
+pub(crate) enum PostgresDecoder {
+    Bool(FixedSizeDecoder<Bool>),
+    Int2(FixedSizeDecoder<Int2>),
+    Int4(FixedSizeDecoder<Int4>),
+    Int8(FixedSizeDecoder<Int8>),
+    Float4(FixedSizeDecoder<Float4>),
+    Float8(FixedSizeDecoder<Float8>),
     Numeric(NumericDecoder),
-    TimestampMicrosecond(TimestampMicrosecondDecoder),
-    TimestampTzMicrosecond(TimestampTzMicrosecondDecoder),
-    Date32(Date32Decoder),
-    Time64Microsecond(Time64MicrosecondDecoder),
-    Interval(IntervalDecoder),
-    TimeTz(TimeTzDecoder),
-    UInt8(UInt8Decoder),
-    UInt32(UInt32Decoder),
-    UInt64(UInt64Decoder),
-    Uuid(FixedSizeBinaryDecoder<{ UUID_SIZE as usize }>),
-    MacAddr(FixedSizeBinaryDecoder<{ MACADDR_SIZE as usize }>),
-    MacAddr8(FixedSizeBinaryDecoder<{ MACADDR8_SIZE as usize }>),
+    Timestamp(FixedSizeDecoder<Timestamp>),
+    TimestampTz(FixedSizeDecoder<TimestampTz>),
+    Date(FixedSizeDecoder<Date>),
+    Time(FixedSizeDecoder<Time>),
+    Interval(FixedSizeDecoder<Interval>),
+    TimeTz(FixedSizeDecoder<TimeTz>),
+    InternalChar(FixedSizeDecoder<InternalChar>),
+    Oid(FixedSizeDecoder<Oid>),
+    UInt64(FixedSizeDecoder<UInt64>),
+    Uuid(FixedSizeDecoder<FixedSizeBinary<{ UUID_SIZE as usize }>>),
+    MacAddr(FixedSizeDecoder<FixedSizeBinary<{ MACADDR_SIZE as usize }>>),
+    MacAddr8(FixedSizeDecoder<FixedSizeBinary<{ MACADDR8_SIZE as usize }>>),
     Inet(InetDecoder),
-    Tid(TidDecoder),
+    Tid(FixedSizeDecoder<Tid>),
     String(StringDecoder),
     Binary(BinaryDecoder),
     Jsonb(JsonbDecoder),
@@ -751,96 +801,53 @@ impl PostgresDecoder {
     /// The decoder for a column, or an error for a type with no decoder.
     pub fn new(name: &str, column: &Column) -> Result<Self, ErrorKind> {
         let decoder = match column.data_type {
-            PostgresType::Bool => PostgresDecoder::Boolean(BooleanDecoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
-            PostgresType::Int2 => PostgresDecoder::Int16(Int16Decoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
-            PostgresType::Int4 => PostgresDecoder::Int32(Int32Decoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
-            PostgresType::Int8 => PostgresDecoder::Int64(Int64Decoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
-            PostgresType::Float4 => PostgresDecoder::Float32(Float32Decoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
-            PostgresType::Float8 => PostgresDecoder::Float64(Float64Decoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
+            PostgresType::Bool => PostgresDecoder::Bool(FixedSizeDecoder::new(name, Bool)),
+            PostgresType::Int2 => PostgresDecoder::Int2(FixedSizeDecoder::new(name, Int2)),
+            PostgresType::Int4 => PostgresDecoder::Int4(FixedSizeDecoder::new(name, Int4)),
+            PostgresType::Int8 | PostgresType::Money => {
+                PostgresDecoder::Int8(FixedSizeDecoder::new(name, Int8))
+            }
+            PostgresType::Float4 => PostgresDecoder::Float4(FixedSizeDecoder::new(name, Float4)),
+            PostgresType::Float8 => PostgresDecoder::Float8(FixedSizeDecoder::new(name, Float8)),
+            PostgresType::Timestamp => {
+                PostgresDecoder::Timestamp(FixedSizeDecoder::new(name, Timestamp))
+            }
+            PostgresType::Date => PostgresDecoder::Date(FixedSizeDecoder::new(name, Date)),
+            PostgresType::Time => PostgresDecoder::Time(FixedSizeDecoder::new(name, Time)),
+            PostgresType::Interval => {
+                PostgresDecoder::Interval(FixedSizeDecoder::new(name, Interval))
+            }
+            PostgresType::TimeTz => PostgresDecoder::TimeTz(FixedSizeDecoder::new(name, TimeTz)),
+            PostgresType::InternalChar => {
+                PostgresDecoder::InternalChar(FixedSizeDecoder::new(name, InternalChar))
+            }
+            PostgresType::Oid(_) => PostgresDecoder::Oid(FixedSizeDecoder::new(name, Oid)),
+            PostgresType::Xid8 | PostgresType::PgLsn => {
+                PostgresDecoder::UInt64(FixedSizeDecoder::new(name, UInt64))
+            }
+            PostgresType::Uuid => {
+                PostgresDecoder::Uuid(FixedSizeDecoder::new(name, FixedSizeBinary))
+            }
+            PostgresType::MacAddr => {
+                PostgresDecoder::MacAddr(FixedSizeDecoder::new(name, FixedSizeBinary))
+            }
+            PostgresType::MacAddr8 => {
+                PostgresDecoder::MacAddr8(FixedSizeDecoder::new(name, FixedSizeBinary))
+            }
+            PostgresType::Tid => PostgresDecoder::Tid(FixedSizeDecoder::new(name, Tid)),
+            PostgresType::TimestampTz(ref timezone) => {
+                PostgresDecoder::TimestampTz(FixedSizeDecoder::new(
+                    name,
+                    TimestampTz {
+                        timezone: timezone.to_string(),
+                    },
+                ))
+            }
             PostgresType::Numeric => PostgresDecoder::Numeric(NumericDecoder {
                 name: name.to_string(),
                 arr: vec![],
             }),
-            PostgresType::Timestamp => {
-                PostgresDecoder::TimestampMicrosecond(TimestampMicrosecondDecoder {
-                    name: name.to_string(),
-                    arr: vec![],
-                })
-            }
-            PostgresType::TimestampTz(ref timezone) => {
-                PostgresDecoder::TimestampTzMicrosecond(TimestampTzMicrosecondDecoder {
-                    name: name.to_string(),
-                    arr: vec![],
-                    timezone: timezone.to_string(),
-                })
-            }
-            PostgresType::Date => PostgresDecoder::Date32(Date32Decoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
-            PostgresType::Time => PostgresDecoder::Time64Microsecond(Time64MicrosecondDecoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
-            PostgresType::Interval => PostgresDecoder::Interval(IntervalDecoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
-            PostgresType::TimeTz => PostgresDecoder::TimeTz(TimeTzDecoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
-            PostgresType::Money => PostgresDecoder::Int64(Int64Decoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
-            PostgresType::InternalChar => PostgresDecoder::UInt8(UInt8Decoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
-            PostgresType::Oid(_) => PostgresDecoder::UInt32(UInt32Decoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
-            PostgresType::Xid8 | PostgresType::PgLsn => PostgresDecoder::UInt64(UInt64Decoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
-            PostgresType::Uuid => PostgresDecoder::Uuid(FixedSizeBinaryDecoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
-            PostgresType::MacAddr => PostgresDecoder::MacAddr(FixedSizeBinaryDecoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
-            PostgresType::MacAddr8 => PostgresDecoder::MacAddr8(FixedSizeBinaryDecoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
             PostgresType::Inet | PostgresType::Cidr => PostgresDecoder::Inet(InetDecoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
-            PostgresType::Tid => PostgresDecoder::Tid(TidDecoder {
                 name: name.to_string(),
                 arr: vec![],
             }),
@@ -895,21 +902,21 @@ impl PostgresDecoder {
 
     pub(crate) fn decode(&mut self, buf: &mut BufferView) -> Result<(), ErrorKind> {
         match *self {
-            PostgresDecoder::Boolean(ref mut decoder) => decoder.decode(buf),
-            PostgresDecoder::Int16(ref mut decoder) => decoder.decode(buf),
-            PostgresDecoder::Int32(ref mut decoder) => decoder.decode(buf),
-            PostgresDecoder::Int64(ref mut decoder) => decoder.decode(buf),
-            PostgresDecoder::Float32(ref mut decoder) => decoder.decode(buf),
-            PostgresDecoder::Float64(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Bool(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Int2(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Int4(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Int8(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Float4(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Float8(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::Numeric(ref mut decoder) => decoder.decode(buf),
-            PostgresDecoder::TimestampMicrosecond(ref mut decoder) => decoder.decode(buf),
-            PostgresDecoder::TimestampTzMicrosecond(ref mut decoder) => decoder.decode(buf),
-            PostgresDecoder::Date32(ref mut decoder) => decoder.decode(buf),
-            PostgresDecoder::Time64Microsecond(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Timestamp(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::TimestampTz(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Date(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Time(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::Interval(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::TimeTz(ref mut decoder) => decoder.decode(buf),
-            PostgresDecoder::UInt8(ref mut decoder) => decoder.decode(buf),
-            PostgresDecoder::UInt32(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::InternalChar(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Oid(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::UInt64(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::Uuid(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::MacAddr(ref mut decoder) => decoder.decode(buf),
@@ -926,21 +933,21 @@ impl PostgresDecoder {
     #[allow(dead_code)]
     pub(crate) fn name(&self) -> String {
         match *self {
-            PostgresDecoder::Boolean(ref decoder) => decoder.name(),
-            PostgresDecoder::Int16(ref decoder) => decoder.name(),
-            PostgresDecoder::Int32(ref decoder) => decoder.name(),
-            PostgresDecoder::Int64(ref decoder) => decoder.name(),
-            PostgresDecoder::Float32(ref decoder) => decoder.name(),
-            PostgresDecoder::Float64(ref decoder) => decoder.name(),
+            PostgresDecoder::Bool(ref decoder) => decoder.name(),
+            PostgresDecoder::Int2(ref decoder) => decoder.name(),
+            PostgresDecoder::Int4(ref decoder) => decoder.name(),
+            PostgresDecoder::Int8(ref decoder) => decoder.name(),
+            PostgresDecoder::Float4(ref decoder) => decoder.name(),
+            PostgresDecoder::Float8(ref decoder) => decoder.name(),
             PostgresDecoder::Numeric(ref decoder) => decoder.name(),
-            PostgresDecoder::TimestampMicrosecond(ref decoder) => decoder.name(),
-            PostgresDecoder::TimestampTzMicrosecond(ref decoder) => decoder.name(),
-            PostgresDecoder::Date32(ref decoder) => decoder.name(),
-            PostgresDecoder::Time64Microsecond(ref decoder) => decoder.name(),
+            PostgresDecoder::Timestamp(ref decoder) => decoder.name(),
+            PostgresDecoder::TimestampTz(ref decoder) => decoder.name(),
+            PostgresDecoder::Date(ref decoder) => decoder.name(),
+            PostgresDecoder::Time(ref decoder) => decoder.name(),
             PostgresDecoder::Interval(ref decoder) => decoder.name(),
             PostgresDecoder::TimeTz(ref decoder) => decoder.name(),
-            PostgresDecoder::UInt8(ref decoder) => decoder.name(),
-            PostgresDecoder::UInt32(ref decoder) => decoder.name(),
+            PostgresDecoder::InternalChar(ref decoder) => decoder.name(),
+            PostgresDecoder::Oid(ref decoder) => decoder.name(),
             PostgresDecoder::UInt64(ref decoder) => decoder.name(),
             PostgresDecoder::Uuid(ref decoder) => decoder.name(),
             PostgresDecoder::MacAddr(ref decoder) => decoder.name(),
@@ -956,21 +963,21 @@ impl PostgresDecoder {
 
     pub(crate) fn finish(&mut self, column_len: usize) -> ArrayRef {
         match *self {
-            PostgresDecoder::Boolean(ref mut decoder) => decoder.finish(column_len),
-            PostgresDecoder::Int16(ref mut decoder) => decoder.finish(column_len),
-            PostgresDecoder::Int32(ref mut decoder) => decoder.finish(column_len),
-            PostgresDecoder::Int64(ref mut decoder) => decoder.finish(column_len),
-            PostgresDecoder::Float32(ref mut decoder) => decoder.finish(column_len),
-            PostgresDecoder::Float64(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Bool(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Int2(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Int4(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Int8(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Float4(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Float8(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::Numeric(ref mut decoder) => decoder.finish(column_len),
-            PostgresDecoder::TimestampMicrosecond(ref mut decoder) => decoder.finish(column_len),
-            PostgresDecoder::TimestampTzMicrosecond(ref mut decoder) => decoder.finish(column_len),
-            PostgresDecoder::Date32(ref mut decoder) => decoder.finish(column_len),
-            PostgresDecoder::Time64Microsecond(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Timestamp(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::TimestampTz(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Date(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Time(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::Interval(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::TimeTz(ref mut decoder) => decoder.finish(column_len),
-            PostgresDecoder::UInt8(ref mut decoder) => decoder.finish(column_len),
-            PostgresDecoder::UInt32(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::InternalChar(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Oid(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::UInt64(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::Uuid(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::MacAddr(ref mut decoder) => decoder.finish(column_len),
