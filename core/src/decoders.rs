@@ -22,14 +22,14 @@ use crate::encoders::{
 };
 use crate::error::ErrorKind;
 use crate::inet::{inet_fields, PgInet};
-use crate::interval::{interval_fields, PgInterval, INTERVAL_SIZE};
+use crate::interval::{interval_fields, PgInterval};
 use crate::numeric::numeric_to_string;
 use crate::pg_schema::{
     Column, PostgresSchema, PostgresType, MACADDR8_SIZE, MACADDR_SIZE, MAX_ARRAY_DIMENSIONS,
     UUID_SIZE,
 };
-use crate::tid::{tid_fields, PgTid, TID_SIZE};
-use crate::timetz::{timetz_fields, PgTimeTz, TIMETZ_SIZE};
+use crate::tid::{tid_fields, PgTid};
+use crate::timetz::{timetz_fields, PgTimeTz};
 
 /// Trait defining the methods needed to decode a Postgres type into an Arrow array
 pub(crate) trait Decoder {
@@ -39,21 +39,10 @@ pub(crate) trait Decoder {
 }
 
 macro_rules! impl_decode {
-    ($struct_name:ident, $size:expr, $transform:expr, $array_kind:ident) => {
+    ($struct_name:ident, $transform:expr, $array_kind:ident) => {
         impl Decoder for $struct_name {
             fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-                let field_size = buf.consume_into_u32()?;
-                if field_size == u32::MAX {
-                    self.arr.push(None);
-                    return Ok(());
-                }
-                if field_size != $size {
-                    return Err(ErrorKind::IncompleteData);
-                }
-
-                let value = $transform(buf.consume_array()?);
-                self.arr.push(Some(value));
-
+                self.arr.push(buf.consume_fixed_field()?.map($transform));
                 Ok(())
             }
 
@@ -73,36 +62,15 @@ macro_rules! impl_decode {
 }
 
 macro_rules! impl_decode_fallible {
-    ($struct_name:ident, $size:expr, $transform:expr, $array_kind:ident) => {
+    ($struct_name:ident, $transform:expr, $array_kind:ident) => {
         impl Decoder for $struct_name {
             fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-                let field_size = buf.consume_into_u32()?;
-
-                if field_size == u32::MAX {
-                    self.arr.push(None);
-                    return Ok(());
-                }
-
-                if field_size != $size {
-                    return Err(ErrorKind::IncompleteData);
-                }
-
-                match $transform(buf.consume_array()?) {
-                    Ok(v) => self.arr.push(Some(v)),
-                    Err(e) => {
-                        // If the error is a decode error, return a decode error with the name of the field
-                        return match e {
-                            ErrorKind::Decode { reason, .. } => {
-                                return Err(ErrorKind::Decode {
-                                    reason,
-                                    name: self.name.to_string(),
-                                })
-                            }
-                            _ => Err(e),
-                        };
-                    }
-                };
-
+                let value = buf
+                    .consume_fixed_field()?
+                    .map($transform)
+                    .transpose()
+                    .map_err(|e| e.in_column(&self.name))?;
+                self.arr.push(value);
                 Ok(())
             }
 
@@ -125,42 +93,21 @@ macro_rules! impl_decode_variable_size {
     ($struct_name:ident, $transform:expr, $extra_bytes:expr, $array_kind:ident, $offset_size:ident) => {
         impl Decoder for $struct_name {
             fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-                let field_size = buf.consume_into_u32()?;
-                if field_size == u32::MAX {
-                    self.arr.push(None);
-                    return Ok(());
-                }
-
-                let field_size = field_size as usize;
-                if field_size > buf.remaining() {
-                    return Err(ErrorKind::IncompleteData);
-                }
-
-                // Skip bytes at the start of the field that are not part of the
-                // value, such as jsonb's version byte. The field length counts
-                // them, so the value is that many bytes shorter.
-                let value_size = field_size
-                    .checked_sub($extra_bytes)
-                    .ok_or(ErrorKind::IncompleteData)?;
-                buf.swallow($extra_bytes);
-
-                let data = buf.consume_into_vec_n(value_size)?;
-                match $transform(data.try_into().unwrap()) {
-                    Ok(v) => self.arr.push(Some(v)),
-                    Err(e) => {
-                        // If the error is a decode error, return a decode error with the name of the field
-                        return match e {
-                            ErrorKind::Decode { reason, .. } => {
-                                return Err(ErrorKind::Decode {
-                                    reason,
-                                    name: self.name.to_string(),
-                                })
-                            }
-                            _ => Err(e),
-                        };
-                    }
-                };
-
+                let value = buf
+                    .consume_field()?
+                    .map(|mut data| {
+                        // Bytes at the start of the field that are not part
+                        // of the value, such as jsonb's version byte, are
+                        // dropped. A field too short to hold them is cut off.
+                        if data.get(..$extra_bytes).is_none() {
+                            return Err(ErrorKind::IncompleteData);
+                        }
+                        data.drain(..$extra_bytes);
+                        $transform(data)
+                    })
+                    .transpose()
+                    .map_err(|e| e.in_column(&self.name))?;
+                self.arr.push(value);
                 Ok(())
             }
 
@@ -186,7 +133,7 @@ pub struct BooleanDecoder {
     arr: Vec<Option<bool>>,
 }
 
-impl_decode!(BooleanDecoder, 1, |b: [u8; 1]| b[0] == 1, BooleanArray);
+impl_decode!(BooleanDecoder, |b: [u8; 1]| b[0] == 1, BooleanArray);
 
 #[derive(Debug)]
 pub struct Int16Decoder {
@@ -194,7 +141,7 @@ pub struct Int16Decoder {
     arr: Vec<Option<i16>>,
 }
 
-impl_decode!(Int16Decoder, 2, i16::from_be_bytes, Int16Array);
+impl_decode!(Int16Decoder, i16::from_be_bytes, Int16Array);
 
 #[derive(Debug)]
 pub struct Int32Decoder {
@@ -202,7 +149,7 @@ pub struct Int32Decoder {
     arr: Vec<Option<i32>>,
 }
 
-impl_decode!(Int32Decoder, 4, i32::from_be_bytes, Int32Array);
+impl_decode!(Int32Decoder, i32::from_be_bytes, Int32Array);
 
 #[derive(Debug)]
 pub struct Int64Decoder {
@@ -210,7 +157,7 @@ pub struct Int64Decoder {
     arr: Vec<Option<i64>>,
 }
 
-impl_decode!(Int64Decoder, 8, i64::from_be_bytes, Int64Array);
+impl_decode!(Int64Decoder, i64::from_be_bytes, Int64Array);
 
 #[derive(Debug)]
 pub struct Float32Decoder {
@@ -218,7 +165,7 @@ pub struct Float32Decoder {
     arr: Vec<Option<f32>>,
 }
 
-impl_decode!(Float32Decoder, 4, f32::from_be_bytes, Float32Array);
+impl_decode!(Float32Decoder, f32::from_be_bytes, Float32Array);
 
 #[derive(Debug)]
 pub struct Float64Decoder {
@@ -226,7 +173,7 @@ pub struct Float64Decoder {
     arr: Vec<Option<f64>>,
 }
 
-impl_decode!(Float64Decoder, 8, f64::from_be_bytes, Float64Array);
+impl_decode!(Float64Decoder, f64::from_be_bytes, Float64Array);
 
 /// Convert Postgres timestamps (microseconds since 2000-01-01) to Arrow timestamps (mircroseconds since 1970-01-01)
 #[inline(always)]
@@ -265,7 +212,6 @@ pub struct TimestampMicrosecondDecoder {
 
 impl_decode_fallible!(
     TimestampMicrosecondDecoder,
-    8,
     |b| {
         let timestamp_us = i64::from_be_bytes(b);
         convert_pg_timestamp_to_arrow_timestamp_microseconds(timestamp_us)
@@ -282,21 +228,14 @@ pub struct TimestampTzMicrosecondDecoder {
 
 impl Decoder for TimestampTzMicrosecondDecoder {
     fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-        let field_size = buf.consume_into_u32()?;
-        if field_size == u32::MAX {
-            self.arr.push(None);
-            return Ok(());
-        }
-
-        if field_size != 8 {
-            return Err(ErrorKind::IncompleteData);
-        }
-
-        let data = buf.consume_into_vec_n(field_size as usize)?;
-        let timestamp_us = i64::from_be_bytes(data.try_into().unwrap());
-        let timestamp_us = convert_pg_timestamp_to_arrow_timestamp_microseconds(timestamp_us)?;
-        self.arr.push(Some(timestamp_us));
-
+        let value = buf
+            .consume_fixed_field()?
+            .map(|bytes| {
+                convert_pg_timestamp_to_arrow_timestamp_microseconds(i64::from_be_bytes(bytes))
+            })
+            .transpose()
+            .map_err(|e| e.in_column(&self.name))?;
+        self.arr.push(value);
         Ok(())
     }
 
@@ -338,7 +277,6 @@ pub struct Date32Decoder {
 
 impl_decode_fallible!(
     Date32Decoder,
-    4,
     |b| {
         let date = i32::from_be_bytes(b);
         convert_pg_date_to_arrow_date(date)
@@ -354,7 +292,6 @@ pub struct Time64MicrosecondDecoder {
 
 impl_decode!(
     Time64MicrosecondDecoder,
-    8,
     i64::from_be_bytes,
     Time64MicrosecondArray
 );
@@ -365,7 +302,7 @@ pub struct UInt8Decoder {
     arr: Vec<Option<u8>>,
 }
 
-impl_decode!(UInt8Decoder, 1, u8::from_be_bytes, UInt8Array);
+impl_decode!(UInt8Decoder, u8::from_be_bytes, UInt8Array);
 
 #[derive(Debug)]
 pub struct UInt32Decoder {
@@ -373,7 +310,7 @@ pub struct UInt32Decoder {
     arr: Vec<Option<u32>>,
 }
 
-impl_decode!(UInt32Decoder, 4, u32::from_be_bytes, UInt32Array);
+impl_decode!(UInt32Decoder, u32::from_be_bytes, UInt32Array);
 
 #[derive(Debug)]
 pub struct UInt64Decoder {
@@ -381,7 +318,7 @@ pub struct UInt64Decoder {
     arr: Vec<Option<u64>>,
 }
 
-impl_decode!(UInt64Decoder, 8, u64::from_be_bytes, UInt64Array);
+impl_decode!(UInt64Decoder, u64::from_be_bytes, UInt64Array);
 
 /// Decodes a fixed-size binary type, such as uuid, of N bytes.
 #[derive(Debug)]
@@ -392,17 +329,7 @@ pub struct FixedSizeBinaryDecoder<const N: usize> {
 
 impl<const N: usize> Decoder for FixedSizeBinaryDecoder<N> {
     fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-        let field_size = buf.consume_into_u32()?;
-        if field_size == u32::MAX {
-            self.arr.push(None);
-            return Ok(());
-        }
-
-        if field_size as usize != N {
-            return Err(ErrorKind::IncompleteData);
-        }
-
-        self.arr.push(Some(buf.consume_array()?));
+        self.arr.push(buf.consume_fixed_field()?);
         Ok(())
     }
 
@@ -436,17 +363,8 @@ pub struct TimeTzDecoder {
 
 impl Decoder for TimeTzDecoder {
     fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-        let field_size = buf.consume_into_u32()?;
-        if field_size == u32::MAX {
-            self.arr.push(None);
-            return Ok(());
-        }
-
-        if field_size as usize != TIMETZ_SIZE {
-            return Err(ErrorKind::IncompleteData);
-        }
-
-        self.arr.push(Some(PgTimeTz::decode(buf.consume_array()?)));
+        self.arr
+            .push(buf.consume_fixed_field()?.map(PgTimeTz::decode));
         Ok(())
     }
 
@@ -479,17 +397,7 @@ pub struct TidDecoder {
 
 impl Decoder for TidDecoder {
     fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-        let field_size = buf.consume_into_u32()?;
-        if field_size == u32::MAX {
-            self.arr.push(None);
-            return Ok(());
-        }
-
-        if field_size as usize != TID_SIZE {
-            return Err(ErrorKind::IncompleteData);
-        }
-
-        self.arr.push(Some(PgTid::decode(buf.consume_array()?)));
+        self.arr.push(buf.consume_fixed_field()?.map(PgTid::decode));
         Ok(())
     }
 
@@ -523,18 +431,15 @@ pub struct InetDecoder {
 
 impl Decoder for InetDecoder {
     fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-        let field_size = buf.consume_into_u32()?;
-        if field_size == u32::MAX {
-            self.arr.push(None);
-            return Ok(());
-        }
-
-        let data = buf.consume_into_vec_n(field_size as usize)?;
-        let inet = PgInet::decode(&data).map_err(|reason| ErrorKind::Decode {
-            reason,
-            name: self.name.clone(),
-        })?;
-        self.arr.push(Some(inet));
+        let inet = buf
+            .consume_field()?
+            .map(|data| PgInet::decode(&data))
+            .transpose()
+            .map_err(|reason| ErrorKind::Decode {
+                reason,
+                name: self.name.clone(),
+            })?;
+        self.arr.push(inet);
         Ok(())
     }
 
@@ -572,18 +477,8 @@ pub struct IntervalDecoder {
 
 impl Decoder for IntervalDecoder {
     fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-        let field_size = buf.consume_into_u32()?;
-        if field_size == u32::MAX {
-            self.arr.push(None);
-            return Ok(());
-        }
-
-        if field_size as usize != INTERVAL_SIZE {
-            return Err(ErrorKind::IncompleteData);
-        }
-
         self.arr
-            .push(Some(PgInterval::decode(buf.consume_array()?)));
+            .push(buf.consume_fixed_field()?.map(PgInterval::decode));
         Ok(())
     }
 
@@ -636,15 +531,7 @@ pub struct BinaryDecoder {
 
 impl Decoder for BinaryDecoder {
     fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-        let field_size = buf.consume_into_u32()?;
-        if field_size == u32::MAX {
-            self.arr.push(None);
-            return Ok(());
-        }
-
-        let data = buf.consume_into_vec_n(field_size as usize)?;
-        self.arr.push(Some(data));
-
+        self.arr.push(buf.consume_field()?);
         Ok(())
     }
 
@@ -748,8 +635,9 @@ impl ArrayDecoder {
 
 impl Decoder for ArrayDecoder {
     fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-        let field_size = buf.consume_into_u32()?;
-        if field_size == u32::MAX {
+        // A null array has no header. A non-null one's header and elements
+        // fill its length.
+        if buf.consume_field_length()?.is_none() {
             self.arr.push(None);
             return Ok(());
         }

@@ -117,6 +117,18 @@ impl ErrorKind {
         }
     }
 
+    /// The error with a decode error's column set to name. Other errors are
+    /// unchanged.
+    pub(crate) fn in_column(self, name: &str) -> ErrorKind {
+        match self {
+            ErrorKind::Decode { reason, .. } => ErrorKind::Decode {
+                reason,
+                name: name.to_string(),
+            },
+            other => other,
+        }
+    }
+
     pub(crate) fn type_unsupported(field: &str, tp: &DataType, msg: &str) -> ErrorKind {
         ErrorKind::TypeNotSupported {
             field: field.to_string(),
@@ -126,7 +138,7 @@ impl ErrorKind {
     }
 
     /// A field whose Arrow type has no default Postgres type, and whose
-    /// metadata names none of the ones it can be written as.
+    /// pg_type metadata names none of the types it can be written as.
     pub(crate) fn unsupported_metadata_output(
         field: &Field,
         allowed: &[PostgresType],
@@ -135,7 +147,7 @@ impl ErrorKind {
             field.name(),
             field.data_type(),
             &format!(
-                "its pg_type metadata must name one of {}",
+                "a field of this type needs pg_type metadata naming one of {}",
                 allowed
                     .iter()
                     .filter_map(PostgresType::typname)
