@@ -487,3 +487,260 @@ def test_fixed_size_binary_without_metadata_encodes_as_bytea(
             assert cursor.fetchall() == [(b"\x00\x01\x02",)]
     finally:
         dbconn.rollback()
+
+
+# Multiranges exist from Postgres 14.
+MULTIRANGE_MIN_SERVER_VERSION = 140000
+
+POINT = pa.struct(
+    [
+        pa.field("x", pa.float64(), nullable=False),
+        pa.field("y", pa.float64(), nullable=False),
+    ]
+)
+POINTS = pa.list_(pa.field("item", POINT, nullable=False))
+
+
+def range_of(element: pa.DataType) -> pa.DataType:
+    return pa.struct(
+        [
+            pa.field("lower", element),
+            pa.field("upper", element),
+            pa.field("lower_inclusive", pa.bool_(), nullable=False),
+            pa.field("upper_inclusive", pa.bool_(), nullable=False),
+            pa.field("empty", pa.bool_(), nullable=False),
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "pg_type, values, arrow_type",
+    [
+        ("int4range", ["[1,10)", "(,5]", "[3,)", "empty", "(,)"], range_of(pa.int32())),
+        ("int8range", ["[1,9223372036854775807)"], range_of(pa.int64())),
+        ("numrange", ["[1.50,2.250]", "(,0)"], range_of(pa.string())),
+        (
+            "daterange",
+            ["[2024-01-01,2024-02-01)", "[infinity,)"],
+            range_of(pa.date32()),
+        ),
+        (
+            "tsrange",
+            ["[2024-01-01 00:00,2024-02-01 12:30)"],
+            range_of(pa.timestamp("us")),
+        ),
+        (
+            "tstzrange",
+            ["[2024-01-01 00:00+00,2024-02-01 12:30+05)"],
+            range_of(pa.timestamp("us", tz="UTC")),
+        ),
+        ("point", ["(1,2)", "(-1.5,1e300)"], POINT),
+        (
+            "line",
+            ["{1,2,3}"],
+            pa.struct([pa.field(n, pa.float64(), nullable=False) for n in "abc"]),
+        ),
+        (
+            "lseg",
+            ["[(1,2),(3,4)]"],
+            pa.struct(
+                [
+                    pa.field("start", POINT, nullable=False),
+                    pa.field("end", POINT, nullable=False),
+                ]
+            ),
+        ),
+        (
+            "box",
+            ["(3,4),(1,2)"],
+            pa.struct(
+                [
+                    pa.field("high", POINT, nullable=False),
+                    pa.field("low", POINT, nullable=False),
+                ]
+            ),
+        ),
+        (
+            "path",
+            ["[(1,2),(3,4)]", "((1,2),(3,4),(5,6))"],
+            pa.struct(
+                [
+                    pa.field("closed", pa.bool_(), nullable=False),
+                    pa.field("points", POINTS, nullable=False),
+                ]
+            ),
+        ),
+        ("polygon", ["((0,0),(1,0),(0,1))"], POINTS),
+        (
+            "circle",
+            ["<(1,2),3>"],
+            pa.struct(
+                [
+                    pa.field("center", POINT, nullable=False),
+                    pa.field("radius", pa.float64(), nullable=False),
+                ]
+            ),
+        ),
+        (
+            "varbit",
+            ["10110", "", "1111111100000000"],
+            pa.struct(
+                [
+                    pa.field("bit_length", pa.uint32(), nullable=False),
+                    pa.field("bytes", pa.binary(), nullable=False),
+                ]
+            ),
+        ),
+        (
+            "bit(5)",
+            ["10110"],
+            pa.struct(
+                [
+                    pa.field("bit_length", pa.uint32(), nullable=False),
+                    pa.field("bytes", pa.binary(), nullable=False),
+                ]
+            ),
+        ),
+        ("tsvector", ["a:1A fat:2,3C rat", "", "'with space':5"], None),
+        ("tsquery", ["fat:AB* & !rat <2> cat | dog", "fat", "a <-> b"], None),
+    ],
+)
+def test_more_builtin_types_round_trip(
+    dbconn: Connection,
+    tmp_path: Path,
+    pg_type: str,
+    values: List[str],
+    arrow_type: Optional[pa.DataType],
+) -> None:
+    table = round_trip(dbconn, tmp_path, pg_type, [*values, None])
+
+    field = table.schema.field("v")
+    if arrow_type is not None:
+        assert field.type == arrow_type
+    assert field.metadata == {b"pg_type": pg_type.split("(")[0].encode()}
+    assert not table.column("v")[-1].is_valid
+
+
+@pytest.mark.parametrize(
+    "pg_type, values",
+    [
+        ("int4multirange", ["{[1,3),[5,7)}", "{}"]),
+        ("nummultirange", ["{[1.5,2.5],(,0)}"]),
+        ("tstzmultirange", ["{[2024-01-01 00:00+00,2024-02-01 00:00+00)}"]),
+    ],
+)
+def test_multiranges_round_trip(
+    dbconn: Connection, tmp_path: Path, pg_type: str, values: List[str]
+) -> None:
+    if dbconn.info.server_version < MULTIRANGE_MIN_SERVER_VERSION:
+        pytest.skip("multiranges exist from Postgres 14")
+
+    table = round_trip(dbconn, tmp_path, pg_type, [*values, None])
+
+    assert table.schema.field("v").metadata == {b"pg_type": pg_type.encode()}
+
+
+@pytest.mark.parametrize(
+    "pg_type, values",
+    [
+        ("int4range[]", ['{"[1,3)","(,5]",empty}']),
+        ("point[]", ['{"(1,2)","(3,4)"}']),
+        ("tsvector[]", ["{\"'a':1\",\"'b'\"}"]),
+        ("varbit[]", ["{101,1}"]),
+    ],
+)
+def test_more_builtin_type_arrays_round_trip(
+    dbconn: Connection, tmp_path: Path, pg_type: str, values: List[str]
+) -> None:
+    round_trip(dbconn, tmp_path, pg_type, [*values, "{}", None])
+
+
+def test_range_bounds_and_flags(dbconn: Connection, tmp_path: Path) -> None:
+    table = round_trip(dbconn, tmp_path, "int4range", ["[1,10)", "(,5]", "empty"])
+
+    assert column_values(table) == [
+        {
+            "lower": 1,
+            "upper": 10,
+            "lower_inclusive": True,
+            "upper_inclusive": False,
+            "empty": False,
+        },
+        # Postgres stores an inclusive upper bound of an integer range as the
+        # next value, exclusive.
+        {
+            "lower": None,
+            "upper": 6,
+            "lower_inclusive": False,
+            "upper_inclusive": False,
+            "empty": False,
+        },
+        {
+            "lower": None,
+            "upper": None,
+            "lower_inclusive": False,
+            "upper_inclusive": False,
+            "empty": True,
+        },
+    ]
+
+
+def test_tsvector_lexemes_and_positions(dbconn: Connection, tmp_path: Path) -> None:
+    table = round_trip(dbconn, tmp_path, "tsvector", ["a:1A fat:2,3C rat"])
+
+    assert column_values(table) == [
+        [
+            {"lexeme": "a", "positions": [{"position": 1, "weight": "A"}]},
+            {
+                "lexeme": "fat",
+                "positions": [
+                    {"position": 2, "weight": "D"},
+                    {"position": 3, "weight": "C"},
+                ],
+            },
+            {"lexeme": "rat", "positions": []},
+        ]
+    ]
+
+
+def test_tsquery_nodes(dbconn: Connection, tmp_path: Path) -> None:
+    table = round_trip(dbconn, tmp_path, "tsquery", ["fat:AB* <2> !rat"])
+
+    operator = {"lexeme": None, "weights": None, "prefix": None}
+    operand = {"operator": None, "distance": None}
+    assert column_values(table) == [
+        [
+            {**operator, "operator": "<->", "distance": 2},
+            {**operator, "operator": "!", "distance": None},
+            {**operand, "lexeme": "rat", "weights": "", "prefix": False},
+            {**operand, "lexeme": "fat", "weights": "AB", "prefix": True},
+        ]
+    ]
+
+
+def test_bit_string_bytes_must_fit_the_length() -> None:
+    bits = pa.array(
+        [{"bit_length": 9, "bytes": b"\xff"}],
+        type=pa.struct(
+            [
+                pa.field("bit_length", pa.uint32(), nullable=False),
+                pa.field("bytes", pa.binary(), nullable=False),
+            ]
+        ),
+    )
+    batch = pa.record_batch({"v": bits})
+    encoder = pgpq.ArrowToPostgresBinaryEncoder(batch.schema)
+    encoder.write_header()
+
+    with pytest.raises(pgpq.EncodeError, match="9 bits take 2 bytes"):
+        encoder.write_batch(batch)
+
+
+def test_points_list_without_metadata_is_a_point_array() -> None:
+    schema = pa.schema([pa.field("v", POINTS)])
+
+    encoder = pgpq.ArrowToPostgresBinaryEncoder(schema)
+
+    assert encoder.schema().columns[0][1].data_type == PgList(
+        Column(False, pgpq.schema.Point())
+    )

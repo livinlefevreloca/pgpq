@@ -1,6 +1,13 @@
+use crate::bit_string::{bit_string_fields, is_bit_string_struct};
 use crate::error::ErrorKind;
+use crate::geometric::{
+    box_fields, circle_fields, geometric_type, line_fields, lseg_fields, path_fields, point_fields,
+    points_type,
+};
 use crate::inet::{inet_fields, is_inet_struct};
 use crate::interval::{interval_fields, is_interval_struct};
+use crate::range::{multirange_type, range_element, range_fields};
+use crate::text_search::{is_lexeme_struct, is_tsquery_node_struct, tsquery_type, tsvector_type};
 use crate::tid::{is_tid_struct, tid_fields};
 use crate::timetz::{is_timetz_struct, timetz_fields};
 use arrow_schema::{DataType, Field, IntervalUnit, Schema, SchemaRef, TimeUnit};
@@ -27,6 +34,9 @@ pub const MAX_ARRAY_DIMENSIONS: usize = 6;
 pub(crate) const UUID_SIZE: i32 = 16;
 pub(crate) const MACADDR_SIZE: i32 = 6;
 pub(crate) const MACADDR8_SIZE: i32 = 8;
+
+/// The prefix of an array type's pg_type.typname: int4's array is _int4.
+pub(crate) const ARRAY_TYPNAME_PREFIX: char = '_';
 
 /// Arrow's usual name for a list's element field.
 const LIST_ELEMENT_NAME: &str = "item";
@@ -121,6 +131,117 @@ impl OidKind {
     }
 }
 
+/// The built-in range types, by their element type. Each has a multirange
+/// type, a set of ranges, from Postgres 14.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RangeKind {
+    Int4,
+    Int8,
+    Numeric,
+    Date,
+    Timestamp,
+    /// tstzrange, whose bounds decode in the given time zone.
+    TimestampTz(String),
+}
+
+impl RangeKind {
+    /// Every kind, with tstzrange in the given time zone.
+    fn all(timezone: &str) -> [RangeKind; 6] {
+        [
+            RangeKind::Int4,
+            RangeKind::Int8,
+            RangeKind::Numeric,
+            RangeKind::Date,
+            RangeKind::Timestamp,
+            RangeKind::TimestampTz(timezone.to_string()),
+        ]
+    }
+
+    /// The type of the range's bounds.
+    pub fn element(&self) -> PostgresType {
+        match self {
+            RangeKind::Int4 => PostgresType::Int4,
+            RangeKind::Int8 => PostgresType::Int8,
+            RangeKind::Numeric => PostgresType::Numeric,
+            RangeKind::Date => PostgresType::Date,
+            RangeKind::Timestamp => PostgresType::Timestamp,
+            RangeKind::TimestampTz(timezone) => PostgresType::TimestampTz(timezone.clone()),
+        }
+    }
+
+    pub const fn range_typname(&self) -> &'static str {
+        match self {
+            RangeKind::Int4 => "int4range",
+            RangeKind::Int8 => "int8range",
+            RangeKind::Numeric => "numrange",
+            RangeKind::Date => "daterange",
+            RangeKind::Timestamp => "tsrange",
+            RangeKind::TimestampTz(_) => "tstzrange",
+        }
+    }
+
+    pub const fn multirange_typname(&self) -> &'static str {
+        match self {
+            RangeKind::Int4 => "int4multirange",
+            RangeKind::Int8 => "int8multirange",
+            RangeKind::Numeric => "nummultirange",
+            RangeKind::Date => "datemultirange",
+            RangeKind::Timestamp => "tsmultirange",
+            RangeKind::TimestampTz(_) => "tstzmultirange",
+        }
+    }
+
+    pub const fn range_oid(&self) -> u32 {
+        match self {
+            RangeKind::Int4 => 3904,
+            RangeKind::Int8 => 3926,
+            RangeKind::Numeric => 3906,
+            RangeKind::Date => 3912,
+            RangeKind::Timestamp => 3908,
+            RangeKind::TimestampTz(_) => 3910,
+        }
+    }
+
+    pub const fn multirange_oid(&self) -> u32 {
+        match self {
+            RangeKind::Int4 => 4451,
+            RangeKind::Int8 => 4536,
+            RangeKind::Numeric => 4532,
+            RangeKind::Date => 4535,
+            RangeKind::Timestamp => 4533,
+            RangeKind::TimestampTz(_) => 4534,
+        }
+    }
+
+    fn from_range_typname(typname: &str, timezone: &str) -> Option<Self> {
+        Self::all(timezone)
+            .into_iter()
+            .find(|kind| kind.range_typname() == typname)
+    }
+
+    fn from_multirange_typname(typname: &str, timezone: &str) -> Option<Self> {
+        Self::all(timezone)
+            .into_iter()
+            .find(|kind| kind.multirange_typname() == typname)
+    }
+
+    /// The kind whose bounds decode to the given Arrow type.
+    pub fn from_element_type(data_type: &DataType) -> Option<Self> {
+        let kind = match data_type {
+            DataType::Int32 => RangeKind::Int4,
+            DataType::Int64 => RangeKind::Int8,
+            DataType::Utf8 => RangeKind::Numeric,
+            DataType::Date32 => RangeKind::Date,
+            DataType::Timestamp(TimeUnit::Microsecond, None) => RangeKind::Timestamp,
+            DataType::Timestamp(TimeUnit::Microsecond, Some(timezone)) => {
+                RangeKind::TimestampTz(timezone.to_string())
+            }
+            _ => return None,
+        };
+        Some(kind)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PostgresType {
     Bool,
@@ -157,6 +278,19 @@ pub enum PostgresType {
     Inet,
     Cidr,
     Tid,
+    Range(RangeKind),
+    Multirange(RangeKind),
+    TsVector,
+    TsQuery,
+    Point,
+    Line,
+    Lseg,
+    Box,
+    Path,
+    Polygon,
+    Circle,
+    Bit,
+    VarBit,
     List((String, Box<Column>)),
     Null,
 }
@@ -196,6 +330,19 @@ impl PostgresType {
             PostgresType::Inet => TypeSize::Variable,
             PostgresType::Cidr => TypeSize::Variable,
             PostgresType::Tid => TypeSize::Fixed(6),
+            PostgresType::Range(_) => TypeSize::Variable,
+            PostgresType::Multirange(_) => TypeSize::Variable,
+            PostgresType::TsVector => TypeSize::Variable,
+            PostgresType::TsQuery => TypeSize::Variable,
+            PostgresType::Point => TypeSize::Fixed(16),
+            PostgresType::Line => TypeSize::Fixed(24),
+            PostgresType::Lseg => TypeSize::Fixed(32),
+            PostgresType::Box => TypeSize::Fixed(32),
+            PostgresType::Path => TypeSize::Variable,
+            PostgresType::Polygon => TypeSize::Variable,
+            PostgresType::Circle => TypeSize::Fixed(24),
+            PostgresType::Bit => TypeSize::Variable,
+            PostgresType::VarBit => TypeSize::Variable,
             PostgresType::Numeric => TypeSize::Variable,
             PostgresType::List(_) => TypeSize::Variable,
             PostgresType::Null => TypeSize::Fixed(0),
@@ -236,6 +383,19 @@ impl PostgresType {
             PostgresType::Inet => Some(869),
             PostgresType::Cidr => Some(650),
             PostgresType::Tid => Some(27),
+            PostgresType::Range(kind) => Some(kind.range_oid()),
+            PostgresType::Multirange(kind) => Some(kind.multirange_oid()),
+            PostgresType::TsVector => Some(3614),
+            PostgresType::TsQuery => Some(3615),
+            PostgresType::Point => Some(600),
+            PostgresType::Line => Some(628),
+            PostgresType::Lseg => Some(601),
+            PostgresType::Box => Some(603),
+            PostgresType::Path => Some(602),
+            PostgresType::Polygon => Some(604),
+            PostgresType::Circle => Some(718),
+            PostgresType::Bit => Some(1560),
+            PostgresType::VarBit => Some(1562),
             PostgresType::List(_) => None,
             PostgresType::Null => None,
         }
@@ -276,6 +436,19 @@ impl PostgresType {
             PostgresType::Inet => "INET".to_string(),
             PostgresType::Cidr => "CIDR".to_string(),
             PostgresType::Tid => "TID".to_string(),
+            PostgresType::Range(kind) => kind.range_typname().to_uppercase(),
+            PostgresType::Multirange(kind) => kind.multirange_typname().to_uppercase(),
+            PostgresType::TsVector => "TSVECTOR".to_string(),
+            PostgresType::TsQuery => "TSQUERY".to_string(),
+            PostgresType::Point => "POINT".to_string(),
+            PostgresType::Line => "LINE".to_string(),
+            PostgresType::Lseg => "LSEG".to_string(),
+            PostgresType::Box => "BOX".to_string(),
+            PostgresType::Path => "PATH".to_string(),
+            PostgresType::Polygon => "POLYGON".to_string(),
+            PostgresType::Circle => "CIRCLE".to_string(),
+            PostgresType::Bit => "BIT".to_string(),
+            PostgresType::VarBit => "VARBIT".to_string(),
             PostgresType::List((_, column)) => {
                 // arrays of structs and such are not supported
                 let inner_tp = column.data_type.name().unwrap();
@@ -325,6 +498,19 @@ impl PostgresType {
             PostgresType::Inet => "inet",
             PostgresType::Cidr => "cidr",
             PostgresType::Tid => "tid",
+            PostgresType::Range(kind) => kind.range_typname(),
+            PostgresType::Multirange(kind) => kind.multirange_typname(),
+            PostgresType::TsVector => "tsvector",
+            PostgresType::TsQuery => "tsquery",
+            PostgresType::Point => "point",
+            PostgresType::Line => "line",
+            PostgresType::Lseg => "lseg",
+            PostgresType::Box => "box",
+            PostgresType::Path => "path",
+            PostgresType::Polygon => "polygon",
+            PostgresType::Circle => "circle",
+            PostgresType::Bit => "bit",
+            PostgresType::VarBit => "varbit",
             PostgresType::List((_, column)) => {
                 return match &column.data_type {
                     // Postgres has one array type per element type, whatever the
@@ -363,7 +549,9 @@ impl PostgresType {
     /// The time zone of a timestamptz, or of the elements of a timestamptz array.
     pub fn timezone(&self) -> Option<&str> {
         match self {
-            PostgresType::TimestampTz(timezone) => Some(timezone),
+            PostgresType::TimestampTz(timezone)
+            | PostgresType::Range(RangeKind::TimestampTz(timezone))
+            | PostgresType::Multirange(RangeKind::TimestampTz(timezone)) => Some(timezone),
             PostgresType::List((_, column)) => column.data_type.timezone(),
             _ => None,
         }
@@ -405,7 +593,28 @@ impl PostgresType {
             "inet" => PostgresType::Inet,
             "cidr" => PostgresType::Cidr,
             "tid" => PostgresType::Tid,
-            other => PostgresType::Oid(OidKind::from_typname(other)?),
+            "tsvector" => PostgresType::TsVector,
+            "tsquery" => PostgresType::TsQuery,
+            "point" => PostgresType::Point,
+            "line" => PostgresType::Line,
+            "lseg" => PostgresType::Lseg,
+            "box" => PostgresType::Box,
+            "path" => PostgresType::Path,
+            "polygon" => PostgresType::Polygon,
+            "circle" => PostgresType::Circle,
+            "bit" => PostgresType::Bit,
+            "varbit" => PostgresType::VarBit,
+            other => {
+                return OidKind::from_typname(other)
+                    .map(PostgresType::Oid)
+                    .or_else(|| {
+                        RangeKind::from_range_typname(other, timezone).map(PostgresType::Range)
+                    })
+                    .or_else(|| {
+                        RangeKind::from_multirange_typname(other, timezone)
+                            .map(PostgresType::Multirange)
+                    })
+            }
         };
         Some(pg_type)
     }
@@ -414,7 +623,7 @@ impl PostgresType {
     /// leaves out, an array's element and a timestamptz's time zone, taken
     /// from the field's Arrow type.
     pub(crate) fn from_typname(typname: &str, field: &Field) -> Result<Self, ErrorKind> {
-        if typname.starts_with('_') {
+        if typname.starts_with(ARRAY_TYPNAME_PREFIX) {
             return match field.data_type() {
                 DataType::List(element) | DataType::LargeList(element) => Ok(PostgresType::List((
                     element.name().to_string(),
@@ -427,15 +636,24 @@ impl PostgresType {
                 }),
             };
         }
-        let timezone = match field.data_type() {
-            DataType::Timestamp(_, Some(timezone)) => timezone.to_string(),
-            _ => DEFAULT_TIMEZONE.to_string(),
-        };
+        let timezone =
+            arrow_timezone(field.data_type()).unwrap_or_else(|| DEFAULT_TIMEZONE.to_string());
         PostgresType::from_scalar_typname(typname, &timezone).ok_or_else(|| {
             ErrorKind::UnsupportedColumnType {
                 typ: typname.to_string(),
             }
         })
+    }
+}
+
+/// The time zone of a timestamp in an Arrow type: the type itself, a range's
+/// bounds, or a multirange's ranges.
+fn arrow_timezone(data_type: &DataType) -> Option<String> {
+    match data_type {
+        DataType::Timestamp(_, Some(timezone)) => Some(timezone.to_string()),
+        DataType::Struct(fields) => range_element(fields).and_then(arrow_timezone),
+        DataType::List(items) => arrow_timezone(items.data_type()),
+        _ => None,
     }
 }
 
@@ -476,6 +694,18 @@ impl From<PostgresType> for DataType {
             PostgresType::PgLsn => DataType::UInt64,
             PostgresType::Inet | PostgresType::Cidr => DataType::Struct(inet_fields()),
             PostgresType::Tid => DataType::Struct(tid_fields()),
+            PostgresType::Range(kind) => DataType::Struct(range_fields(kind.element().into())),
+            PostgresType::Multirange(kind) => multirange_type(kind.element().into()),
+            PostgresType::TsVector => tsvector_type(),
+            PostgresType::TsQuery => tsquery_type(),
+            PostgresType::Point => DataType::Struct(point_fields()),
+            PostgresType::Line => DataType::Struct(line_fields()),
+            PostgresType::Lseg => DataType::Struct(lseg_fields()),
+            PostgresType::Box => DataType::Struct(box_fields()),
+            PostgresType::Path => DataType::Struct(path_fields()),
+            PostgresType::Polygon => points_type(),
+            PostgresType::Circle => DataType::Struct(circle_fields()),
+            PostgresType::Bit | PostgresType::VarBit => DataType::Struct(bit_string_fields()),
             PostgresType::List((name, column)) => {
                 let name = name.replace("list_", "");
                 DataType::List(Arc::new(column.to_field(&name)))
@@ -488,6 +718,19 @@ impl From<PostgresType> for DataType {
 impl TryFrom<DataType> for PostgresType {
     type Error = ErrorKind;
     fn try_from(data_type: DataType) -> Result<Self, ErrorKind> {
+        // A geometric or range struct is told apart by its fields.
+        if let DataType::Struct(fields) = &data_type {
+            if let Some(pg_type) = geometric_type(fields) {
+                return Ok(pg_type);
+            }
+
+            if let Some(element) = range_element(fields) {
+                return RangeKind::from_element_type(element)
+                    .map(PostgresType::Range)
+                    .ok_or(ErrorKind::UnsupportedArrowType { typ: data_type });
+            }
+        }
+
         let pg_type = match data_type {
             DataType::Boolean => PostgresType::Bool,
             DataType::Binary => PostgresType::Bytea,
@@ -513,6 +756,14 @@ impl TryFrom<DataType> for PostgresType {
             DataType::Struct(ref fields) if is_timetz_struct(fields) => PostgresType::TimeTz,
             DataType::Struct(ref fields) if is_inet_struct(fields) => PostgresType::Inet,
             DataType::Struct(ref fields) if is_tid_struct(fields) => PostgresType::Tid,
+            // Without metadata a bit string is a varbit, which holds any length.
+            DataType::Struct(ref fields) if is_bit_string_struct(fields) => PostgresType::VarBit,
+            DataType::List(ref items) if matches!(items.data_type(), DataType::Struct(fields) if is_lexeme_struct(fields)) => {
+                PostgresType::TsVector
+            }
+            DataType::List(ref items) if matches!(items.data_type(), DataType::Struct(fields) if is_tsquery_node_struct(fields)) => {
+                PostgresType::TsQuery
+            }
             DataType::List(element) | DataType::LargeList(element) => PostgresType::List((
                 element.name().to_string(),
                 Box::new(Column::try_from(element.as_ref())?),
@@ -546,7 +797,7 @@ impl Column {
     /// A column from its type's name in pg_type.typname. An array is named
     /// after its element with a leading underscore, as in the catalog.
     pub fn from_typname(typname: &str, nullable: bool, timezone: &str) -> Result<Self, ErrorKind> {
-        let data_type = match typname.strip_prefix('_') {
+        let data_type = match typname.strip_prefix(ARRAY_TYPNAME_PREFIX) {
             Some(element) => PostgresType::List((
                 LIST_ELEMENT_NAME.to_string(),
                 Box::new(Column::from_typname(element, true, timezone)?),

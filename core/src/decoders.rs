@@ -4,27 +4,38 @@ use arrow_array::builder::GenericByteBuilder;
 use arrow_array::types::GenericBinaryType;
 use arrow_array::{self, new_empty_array, Array, ArrayRef};
 use arrow_array::{
-    BooleanArray, Date32Array, FixedSizeBinaryArray, Float32Array, Float64Array, GenericListArray,
-    GenericStringArray, Int16Array, Int32Array, Int64Array, StringArray, StructArray,
-    Time64MicrosecondArray, TimestampMicrosecondArray, UInt16Array, UInt32Array, UInt64Array,
-    UInt8Array,
+    BinaryArray, BooleanArray, Date32Array, FixedSizeBinaryArray, Float32Array, Float64Array,
+    GenericListArray, GenericStringArray, Int16Array, Int32Array, Int64Array, StringArray,
+    StructArray, Time64MicrosecondArray, TimestampMicrosecondArray, UInt16Array, UInt32Array,
+    UInt64Array, UInt8Array,
 };
-use arrow_schema::DataType;
+use arrow_schema::{DataType, Fields};
 use std::sync::Arc;
 
 use crate::array::{ArrayHeader, ArrayShape, ListLevels};
-use crate::buffer_view::BufferView;
+use crate::bit_string::{bit_string_fields, PgBitString};
+use crate::buffer_view::{BufferView, NULL_FIELD_LENGTH};
 use crate::encoders::{
     DATE_INFINITY, DATE_NEG_INFINITY, PG_BASE_DATE_OFFSET, PG_BASE_TIMESTAMP_OFFSET_US,
     TIMESTAMP_INFINITY, TIMESTAMP_NEG_INFINITY,
 };
 use crate::error::ErrorKind;
+use crate::geometric::{
+    box_fields, circle_fields, line_fields, lseg_fields, path_fields, point_fields, point_item,
+    PgCircle, PgLine, PgPath, PgPoint, PgPointPair, PgPolygon, BOX_SIZE, CIRCLE_SIZE, LINE_SIZE,
+    LSEG_SIZE, POINT_SIZE,
+};
 use crate::inet::{inet_fields, PgInet};
 use crate::interval::{interval_fields, PgInterval, INTERVAL_SIZE};
 use crate::numeric::numeric_to_string;
 use crate::pg_schema::{
-    Column, PostgresSchema, PostgresType, MACADDR8_SIZE, MACADDR_SIZE, MAX_ARRAY_DIMENSIONS,
-    UUID_SIZE,
+    Column, PostgresSchema, PostgresType, RangeKind, MACADDR8_SIZE, MACADDR_SIZE,
+    MAX_ARRAY_DIMENSIONS, UUID_SIZE,
+};
+use crate::range::{range_fields, range_item, RangeFlags, LOWER_FIELD, UPPER_FIELD};
+use crate::text_search::{
+    lexeme_fields, lexeme_item, position_fields, position_item, tsquery_node_fields,
+    tsquery_node_item, Lexeme, LexemePosition, PgTsQuery, PgTsVector, TsOperator, TsQueryNode,
 };
 use crate::tid::{tid_fields, PgTid, TID_SIZE};
 use crate::timetz::{timetz_fields, PgTimeTz, TIMETZ_SIZE};
@@ -89,6 +100,61 @@ impl<T: FixedSizeType> Decoder for FixedSizeDecoder<T> {
             .map(T::convert)
             .transpose()
             .map_err(|e| e.in_column(&self.name))?;
+        self.arr.push(value);
+        Ok(())
+    }
+
+    fn name(&self) -> String {
+        self.name.to_string()
+    }
+
+    fn finish(&mut self, column_len: usize) -> ArrayRef {
+        self.arr.resize(column_len, None);
+        // Taking the values resets the decoder for the next batch.
+        self.pg_type.to_array(std::mem::take(&mut self.arr))
+    }
+}
+
+/// A Postgres type whose fields vary in size, and the Arrow array its values
+/// make.
+pub(crate) trait VariableSizeType: std::fmt::Debug {
+    type Value: Clone + std::fmt::Debug;
+
+    /// The value that a non-null field's bytes hold.
+    fn convert(bytes: &[u8]) -> Result<Self::Value, String>;
+
+    /// The Arrow array of one batch's values.
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef;
+}
+
+/// Decodes a column of a variable-size type.
+#[derive(Debug)]
+pub(crate) struct VariableSizeDecoder<T: VariableSizeType> {
+    name: String,
+    pg_type: T,
+    arr: Vec<Option<T::Value>>,
+}
+
+impl<T: VariableSizeType> VariableSizeDecoder<T> {
+    fn new(name: &str, pg_type: T) -> Self {
+        Self {
+            name: name.to_string(),
+            pg_type,
+            arr: vec![],
+        }
+    }
+}
+
+impl<T: VariableSizeType> Decoder for VariableSizeDecoder<T> {
+    fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
+        let value = buf
+            .consume_field()?
+            .map(|bytes| T::convert(&bytes))
+            .transpose()
+            .map_err(|reason| ErrorKind::Decode {
+                reason,
+                name: self.name.clone(),
+            })?;
         self.arr.push(value);
         Ok(())
     }
@@ -507,36 +573,137 @@ impl FixedSizeType for Interval {
     }
 }
 
-/// Decodes an inet or cidr column into a struct of the address as text and
-/// the netmask length.
+/// point, as a struct of x and y.
 #[derive(Debug)]
-pub struct InetDecoder {
-    name: String,
-    arr: Vec<Option<PgInet>>,
+pub(crate) struct Point;
+
+impl FixedSizeType for Point {
+    type Bytes = [u8; POINT_SIZE];
+    type Value = PgPoint;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(PgPoint::decode(bytes))
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        let (_, columns, _) =
+            point_array(values.iter().map(|v| v.unwrap_or_default())).into_parts();
+        Arc::new(StructArray::new(
+            point_fields(),
+            columns,
+            null_buffer(&values),
+        ))
+    }
 }
 
-impl Decoder for InetDecoder {
-    fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
-        let inet = buf
-            .consume_field()?
-            .map(|data| PgInet::decode(&data))
-            .transpose()
-            .map_err(|reason| ErrorKind::Decode {
-                reason,
-                name: self.name.clone(),
-            })?;
-        self.arr.push(inet);
-        Ok(())
+/// line, as a struct of the coefficients of ax + by + c = 0.
+#[derive(Debug)]
+pub(crate) struct Line;
+
+impl FixedSizeType for Line {
+    type Bytes = [u8; LINE_SIZE];
+    type Value = PgLine;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(PgLine::decode(bytes))
     }
 
-    fn name(&self) -> String {
-        self.name.to_string()
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        let parts: Vec<PgLine> = values.iter().map(|v| v.unwrap_or_default()).collect();
+        let a = Float64Array::from_iter_values(parts.iter().map(|p| p.a));
+        let b = Float64Array::from_iter_values(parts.iter().map(|p| p.b));
+        let c = Float64Array::from_iter_values(parts.iter().map(|p| p.c));
+        Arc::new(StructArray::new(
+            line_fields(),
+            vec![Arc::new(a), Arc::new(b), Arc::new(c)],
+            null_buffer(&values),
+        ))
+    }
+}
+
+/// The struct array of point pairs, named by the given fields: an lseg's
+/// start and end, or a box's high and low corners.
+fn point_pair_array(fields: Fields, values: Vec<Option<PgPointPair>>) -> ArrayRef {
+    let parts: Vec<PgPointPair> = values.iter().map(|v| v.unwrap_or_default()).collect();
+    let first = point_array(parts.iter().map(|p| p.first));
+    let second = point_array(parts.iter().map(|p| p.second));
+    Arc::new(StructArray::new(
+        fields,
+        vec![Arc::new(first), Arc::new(second)],
+        null_buffer(&values),
+    ))
+}
+
+/// lseg, as a struct of its start and end points.
+#[derive(Debug)]
+pub(crate) struct Lseg;
+
+impl FixedSizeType for Lseg {
+    type Bytes = [u8; LSEG_SIZE];
+    type Value = PgPointPair;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(PgPointPair::decode(bytes))
     }
 
-    fn finish(&mut self, column_len: usize) -> ArrayRef {
-        self.arr.resize(column_len, None);
-        // Taking the values resets the decoder for the next batch.
-        let values = std::mem::take(&mut self.arr);
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        point_pair_array(lseg_fields(), values)
+    }
+}
+
+/// box, as a struct of its upper right and lower left corners.
+#[derive(Debug)]
+pub(crate) struct GeometricBox;
+
+impl FixedSizeType for GeometricBox {
+    type Bytes = [u8; BOX_SIZE];
+    type Value = PgPointPair;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(PgPointPair::decode(bytes))
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        point_pair_array(box_fields(), values)
+    }
+}
+
+/// circle, as a struct of its center and radius.
+#[derive(Debug)]
+pub(crate) struct Circle;
+
+impl FixedSizeType for Circle {
+    type Bytes = [u8; CIRCLE_SIZE];
+    type Value = PgCircle;
+
+    fn convert(bytes: Self::Bytes) -> Result<Self::Value, ErrorKind> {
+        Ok(PgCircle::decode(bytes))
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        let parts: Vec<PgCircle> = values.iter().map(|v| v.unwrap_or_default()).collect();
+        let center = point_array(parts.iter().map(|p| p.center));
+        let radius = Float64Array::from_iter_values(parts.iter().map(|p| p.radius));
+        Arc::new(StructArray::new(
+            circle_fields(),
+            vec![Arc::new(center), Arc::new(radius)],
+            null_buffer(&values),
+        ))
+    }
+}
+
+/// inet and cidr, as a struct of the address as text and the netmask length.
+#[derive(Debug)]
+pub(crate) struct Inet;
+
+impl VariableSizeType for Inet {
+    type Value = PgInet;
+
+    fn convert(bytes: &[u8]) -> Result<Self::Value, String> {
+        PgInet::decode(bytes)
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
         // A null value's slot holds an empty address under the struct's null.
         let address = StringArray::from_iter_values(
             values
@@ -545,12 +712,223 @@ impl Decoder for InetDecoder {
         );
         let netmask_bits =
             UInt8Array::from_iter_values(values.iter().map(|v| v.map_or(0, |i| i.netmask_bits)));
-
         Arc::new(StructArray::new(
             inet_fields(),
             vec![Arc::new(address), Arc::new(netmask_bits)],
             null_buffer(&values),
-        )) as ArrayRef
+        ))
+    }
+}
+
+/// The struct array of points, none of them null.
+fn point_array(points: impl IntoIterator<Item = PgPoint>) -> StructArray {
+    let (x, y): (Vec<f64>, Vec<f64>) = points.into_iter().map(|p| (p.x, p.y)).unzip();
+    StructArray::new(
+        point_fields(),
+        vec![
+            Arc::new(Float64Array::from(x)),
+            Arc::new(Float64Array::from(y)),
+        ],
+        None,
+    )
+}
+
+/// The list array of each row's points, with the rows' nulls.
+fn points_list_array<'a>(
+    rows: impl Iterator<Item = &'a [PgPoint]>,
+    nulls: Option<NullBuffer>,
+) -> GenericListArray<i32> {
+    let rows: Vec<&[PgPoint]> = rows.collect();
+    let offsets = OffsetBuffer::from_lengths(rows.iter().map(|points| points.len()));
+    let points = point_array(rows.iter().flat_map(|points| points.iter().copied()));
+    GenericListArray::new(point_item(), offsets, Arc::new(points), nulls)
+}
+
+/// path, as a struct of whether it is closed and its points.
+#[derive(Debug)]
+pub(crate) struct Path;
+
+impl VariableSizeType for Path {
+    type Value = PgPath;
+
+    fn convert(bytes: &[u8]) -> Result<Self::Value, String> {
+        PgPath::decode(bytes)
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        let closed = BooleanArray::from(
+            values
+                .iter()
+                .map(|v| v.as_ref().is_some_and(|path| path.closed))
+                .collect::<Vec<_>>(),
+        );
+        // A null path's slot holds no points under the struct's null.
+        let points = points_list_array(
+            values
+                .iter()
+                .map(|v| v.as_ref().map_or(&[][..], |path| &path.points)),
+            None,
+        );
+        Arc::new(StructArray::new(
+            path_fields(),
+            vec![Arc::new(closed), Arc::new(points)],
+            null_buffer(&values),
+        ))
+    }
+}
+
+/// polygon, as a list of its points.
+#[derive(Debug)]
+pub(crate) struct Polygon;
+
+impl VariableSizeType for Polygon {
+    type Value = PgPolygon;
+
+    fn convert(bytes: &[u8]) -> Result<Self::Value, String> {
+        PgPolygon::decode(bytes)
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        Arc::new(points_list_array(
+            values
+                .iter()
+                .map(|v| v.as_ref().map_or(&[][..], |polygon| &polygon.points)),
+            null_buffer(&values),
+        ))
+    }
+}
+
+/// bit and varbit, as a struct of the number of bits and the packed bytes.
+#[derive(Debug)]
+pub(crate) struct BitString;
+
+impl VariableSizeType for BitString {
+    type Value = PgBitString;
+
+    fn convert(bytes: &[u8]) -> Result<Self::Value, String> {
+        PgBitString::decode(bytes)
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        let bit_length = UInt32Array::from_iter_values(
+            values
+                .iter()
+                .map(|v| v.as_ref().map_or(0, |b| b.bit_length)),
+        );
+        let bytes = BinaryArray::from_iter_values(
+            values
+                .iter()
+                .map(|v| v.as_ref().map_or(&[][..], |b| &b.bytes)),
+        );
+        Arc::new(StructArray::new(
+            bit_string_fields(),
+            vec![Arc::new(bit_length), Arc::new(bytes)],
+            null_buffer(&values),
+        ))
+    }
+}
+
+/// tsvector, as a list of its lexemes, each with its list of positions.
+#[derive(Debug)]
+pub(crate) struct TsVector;
+
+impl VariableSizeType for TsVector {
+    type Value = PgTsVector;
+
+    fn convert(bytes: &[u8]) -> Result<Self::Value, String> {
+        PgTsVector::decode(bytes)
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        let lexemes: Vec<&Lexeme> = values.iter().flatten().flat_map(|v| &v.lexemes).collect();
+        let positions: Vec<&LexemePosition> = lexemes
+            .iter()
+            .flat_map(|lexeme| &lexeme.positions)
+            .collect();
+
+        let position_struct = StructArray::new(
+            position_fields(),
+            vec![
+                Arc::new(UInt16Array::from_iter_values(
+                    positions.iter().map(|p| p.position),
+                )),
+                Arc::new(StringArray::from_iter_values(
+                    positions.iter().map(|p| p.weight.letter().to_string()),
+                )),
+            ],
+            None,
+        );
+        let positions_list = GenericListArray::<i32>::new(
+            position_item(),
+            OffsetBuffer::from_lengths(lexemes.iter().map(|lexeme| lexeme.positions.len())),
+            Arc::new(position_struct),
+            None,
+        );
+        let lexeme_struct = StructArray::new(
+            lexeme_fields(),
+            vec![
+                Arc::new(StringArray::from_iter_values(
+                    lexemes.iter().map(|lexeme| lexeme.text.as_str()),
+                )),
+                Arc::new(positions_list),
+            ],
+            None,
+        );
+        Arc::new(GenericListArray::<i32>::new(
+            lexeme_item(),
+            OffsetBuffer::from_lengths(
+                values
+                    .iter()
+                    .map(|v| v.as_ref().map_or(0, |tsvector| tsvector.lexemes.len())),
+            ),
+            Arc::new(lexeme_struct),
+            null_buffer(&values),
+        ))
+    }
+}
+
+/// tsquery, as a list of its nodes in the order Postgres sends them.
+#[derive(Debug)]
+pub(crate) struct TsQuery;
+
+impl VariableSizeType for TsQuery {
+    type Value = PgTsQuery;
+
+    fn convert(bytes: &[u8]) -> Result<Self::Value, String> {
+        PgTsQuery::decode(bytes)
+    }
+
+    fn to_array(&self, values: Vec<Option<Self::Value>>) -> ArrayRef {
+        let nodes: Vec<&TsQueryNode> = values.iter().flatten().flat_map(|v| &v.nodes).collect();
+        let node_struct = StructArray::new(
+            tsquery_node_fields(),
+            vec![
+                Arc::new(StringArray::from_iter(
+                    nodes.iter().map(|n| n.operator().map(TsOperator::symbol)),
+                )),
+                Arc::new(UInt16Array::from_iter(
+                    nodes
+                        .iter()
+                        .map(|n| n.operator().and_then(TsOperator::distance)),
+                )),
+                Arc::new(StringArray::from_iter(nodes.iter().map(|n| n.lexeme()))),
+                Arc::new(StringArray::from_iter(
+                    nodes.iter().map(|n| n.weight_letters()),
+                )),
+                Arc::new(BooleanArray::from_iter(nodes.iter().map(|n| n.prefix()))),
+            ],
+            None,
+        );
+        Arc::new(GenericListArray::<i32>::new(
+            tsquery_node_item(),
+            OffsetBuffer::from_lengths(
+                values
+                    .iter()
+                    .map(|v| v.as_ref().map_or(0, |tsquery| tsquery.nodes.len())),
+            ),
+            Arc::new(node_struct),
+            null_buffer(&values),
+        ))
     }
 }
 
@@ -754,6 +1132,174 @@ impl Decoder for ArrayDecoder {
     }
 }
 
+/// Decodes a range column into a struct of its bounds and flags.
+///
+/// Each bound Postgres sends is a field of the element type, so the element's
+/// own decoders read them. A bound the range does not send is null.
+#[derive(Debug)]
+pub(crate) struct RangeDecoder {
+    name: String,
+    element: DataType,
+    lower: Box<PostgresDecoder>,
+    upper: Box<PostgresDecoder>,
+    flags: Vec<Option<RangeFlags>>,
+}
+
+impl RangeDecoder {
+    fn new(name: &str, kind: &RangeKind) -> Result<Self, ErrorKind> {
+        let element = Column {
+            data_type: kind.element(),
+            nullable: true,
+        };
+        Ok(Self {
+            name: name.to_string(),
+            element: kind.element().into(),
+            lower: Box::new(PostgresDecoder::new(LOWER_FIELD, &element)?),
+            upper: Box::new(PostgresDecoder::new(UPPER_FIELD, &element)?),
+            flags: vec![],
+        })
+    }
+
+    /// Reads a bound the flags say the range sends, or records a null.
+    fn decode_bound(
+        bound: &mut PostgresDecoder,
+        sent: bool,
+        buf: &mut BufferView<'_>,
+    ) -> Result<(), ErrorKind> {
+        if sent {
+            bound.decode(buf)
+        } else {
+            bound.decode_null()
+        }
+    }
+}
+
+impl Decoder for RangeDecoder {
+    fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
+        let Some(length) = buf.consume_field_length()? else {
+            // A null range has null bounds under the struct's null.
+            self.lower.decode_null()?;
+            self.upper.decode_null()?;
+            self.flags.push(None);
+            return Ok(());
+        };
+
+        let remaining = buf.remaining();
+        let [byte] = buf.consume_array()?;
+        let flags = RangeFlags::decode(byte);
+        Self::decode_bound(&mut self.lower, flags.has_lower(), buf)
+            .and_then(|()| Self::decode_bound(&mut self.upper, flags.has_upper(), buf))
+            .map_err(|e| e.in_column(&self.name))?;
+
+        // The flags and bounds must fill the range's length exactly.
+        let read = remaining - buf.remaining();
+        if read != length {
+            return Err(ErrorKind::Decode {
+                reason: format!("a range of {length} bytes held {read}"),
+                name: self.name.clone(),
+            });
+        }
+
+        self.flags.push(Some(flags));
+        Ok(())
+    }
+
+    fn name(&self) -> String {
+        self.name.to_string()
+    }
+
+    fn finish(&mut self, column_len: usize) -> ArrayRef {
+        self.flags.resize(column_len, None);
+        // Taking the flags resets the decoder for the next batch.
+        let flags = std::mem::take(&mut self.flags);
+        let flag = |get: fn(&RangeFlags) -> bool| {
+            Arc::new(BooleanArray::from(
+                flags
+                    .iter()
+                    .map(|f| f.as_ref().is_some_and(get))
+                    .collect::<Vec<_>>(),
+            )) as ArrayRef
+        };
+        Arc::new(StructArray::new(
+            range_fields(self.element.clone()),
+            vec![
+                self.lower.finish(column_len),
+                self.upper.finish(column_len),
+                flag(|f| f.lower_inclusive),
+                flag(|f| f.upper_inclusive),
+                flag(|f| f.empty),
+            ],
+            null_buffer(&flags),
+        ))
+    }
+}
+
+/// Decodes a multirange column into a list of its ranges.
+#[derive(Debug)]
+pub(crate) struct MultirangeDecoder {
+    name: String,
+    element: DataType,
+    ranges: RangeDecoder,
+    /// The number of ranges in each row, or None for a null row.
+    counts: Vec<Option<usize>>,
+}
+
+impl MultirangeDecoder {
+    fn new(name: &str, kind: &RangeKind) -> Result<Self, ErrorKind> {
+        Ok(Self {
+            name: name.to_string(),
+            element: kind.element().into(),
+            ranges: RangeDecoder::new(name, kind)?,
+            counts: vec![],
+        })
+    }
+}
+
+impl Decoder for MultirangeDecoder {
+    fn decode(&mut self, buf: &mut BufferView<'_>) -> Result<(), ErrorKind> {
+        let Some(length) = buf.consume_field_length()? else {
+            self.counts.push(None);
+            return Ok(());
+        };
+
+        // A multirange is its number of ranges, then each range as a field.
+        let remaining = buf.remaining();
+        let count = buf.consume_into_u32()? as usize;
+        for _ in 0..count {
+            self.ranges.decode(buf)?;
+        }
+
+        // The ranges must fill the multirange's length exactly.
+        let read = remaining - buf.remaining();
+        if read != length {
+            return Err(ErrorKind::Decode {
+                reason: format!("a multirange of {length} bytes held {read}"),
+                name: self.name.clone(),
+            });
+        }
+
+        self.counts.push(Some(count));
+        Ok(())
+    }
+
+    fn name(&self) -> String {
+        self.name.to_string()
+    }
+
+    fn finish(&mut self, column_len: usize) -> ArrayRef {
+        self.counts.resize(column_len, None);
+        // Taking the counts resets the decoder for the next batch.
+        let counts = std::mem::take(&mut self.counts);
+        let total = counts.iter().flatten().sum();
+        Arc::new(GenericListArray::<i32>::new(
+            range_item(self.element.clone()),
+            OffsetBuffer::from_lengths(counts.iter().map(|count| count.unwrap_or(0))),
+            self.ranges.finish(total),
+            null_buffer(&counts),
+        ))
+    }
+}
+
 /// The null buffer of a column's values, or None when none is null.
 fn null_buffer<T>(values: &[Option<T>]) -> Option<NullBuffer> {
     let has_nulls = !values.iter().all(Option::is_some);
@@ -782,7 +1328,19 @@ pub(crate) enum PostgresDecoder {
     Uuid(FixedSizeDecoder<FixedSizeBinary<{ UUID_SIZE as usize }>>),
     MacAddr(FixedSizeDecoder<FixedSizeBinary<{ MACADDR_SIZE as usize }>>),
     MacAddr8(FixedSizeDecoder<FixedSizeBinary<{ MACADDR8_SIZE as usize }>>),
-    Inet(InetDecoder),
+    Inet(VariableSizeDecoder<Inet>),
+    Point(FixedSizeDecoder<Point>),
+    Line(FixedSizeDecoder<Line>),
+    Lseg(FixedSizeDecoder<Lseg>),
+    Box(FixedSizeDecoder<GeometricBox>),
+    Circle(FixedSizeDecoder<Circle>),
+    Path(VariableSizeDecoder<Path>),
+    Polygon(VariableSizeDecoder<Polygon>),
+    BitString(VariableSizeDecoder<BitString>),
+    TsVector(VariableSizeDecoder<TsVector>),
+    TsQuery(VariableSizeDecoder<TsQuery>),
+    Range(RangeDecoder),
+    Multirange(MultirangeDecoder),
     Tid(FixedSizeDecoder<Tid>),
     String(StringDecoder),
     Binary(BinaryDecoder),
@@ -847,10 +1405,31 @@ impl PostgresDecoder {
                 name: name.to_string(),
                 arr: vec![],
             }),
-            PostgresType::Inet | PostgresType::Cidr => PostgresDecoder::Inet(InetDecoder {
-                name: name.to_string(),
-                arr: vec![],
-            }),
+            PostgresType::Inet | PostgresType::Cidr => {
+                PostgresDecoder::Inet(VariableSizeDecoder::new(name, Inet))
+            }
+            PostgresType::Point => PostgresDecoder::Point(FixedSizeDecoder::new(name, Point)),
+            PostgresType::Line => PostgresDecoder::Line(FixedSizeDecoder::new(name, Line)),
+            PostgresType::Lseg => PostgresDecoder::Lseg(FixedSizeDecoder::new(name, Lseg)),
+            PostgresType::Box => PostgresDecoder::Box(FixedSizeDecoder::new(name, GeometricBox)),
+            PostgresType::Circle => PostgresDecoder::Circle(FixedSizeDecoder::new(name, Circle)),
+            PostgresType::Path => PostgresDecoder::Path(VariableSizeDecoder::new(name, Path)),
+            PostgresType::Polygon => {
+                PostgresDecoder::Polygon(VariableSizeDecoder::new(name, Polygon))
+            }
+            PostgresType::Bit | PostgresType::VarBit => {
+                PostgresDecoder::BitString(VariableSizeDecoder::new(name, BitString))
+            }
+            PostgresType::TsVector => {
+                PostgresDecoder::TsVector(VariableSizeDecoder::new(name, TsVector))
+            }
+            PostgresType::TsQuery => {
+                PostgresDecoder::TsQuery(VariableSizeDecoder::new(name, TsQuery))
+            }
+            PostgresType::Range(ref kind) => PostgresDecoder::Range(RangeDecoder::new(name, kind)?),
+            PostgresType::Multirange(ref kind) => {
+                PostgresDecoder::Multirange(MultirangeDecoder::new(name, kind)?)
+            }
             PostgresType::Text
             | PostgresType::Char
             | PostgresType::Varchar
@@ -900,6 +1479,11 @@ impl PostgresDecoder {
         Ok(decoder)
     }
 
+    /// Decodes a null, as a field whose length is the null marker.
+    pub(crate) fn decode_null(&mut self) -> Result<(), ErrorKind> {
+        self.decode(&mut BufferView::new(&NULL_FIELD_LENGTH.to_be_bytes()))
+    }
+
     pub(crate) fn decode(&mut self, buf: &mut BufferView) -> Result<(), ErrorKind> {
         match *self {
             PostgresDecoder::Bool(ref mut decoder) => decoder.decode(buf),
@@ -922,6 +1506,18 @@ impl PostgresDecoder {
             PostgresDecoder::MacAddr(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::MacAddr8(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::Inet(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Point(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Line(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Lseg(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Box(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Circle(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Path(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Polygon(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::BitString(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::TsVector(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::TsQuery(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Range(ref mut decoder) => decoder.decode(buf),
+            PostgresDecoder::Multirange(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::Tid(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::String(ref mut decoder) => decoder.decode(buf),
             PostgresDecoder::Binary(ref mut decoder) => decoder.decode(buf),
@@ -953,6 +1549,18 @@ impl PostgresDecoder {
             PostgresDecoder::MacAddr(ref decoder) => decoder.name(),
             PostgresDecoder::MacAddr8(ref decoder) => decoder.name(),
             PostgresDecoder::Inet(ref decoder) => decoder.name(),
+            PostgresDecoder::Point(ref decoder) => decoder.name(),
+            PostgresDecoder::Line(ref decoder) => decoder.name(),
+            PostgresDecoder::Lseg(ref decoder) => decoder.name(),
+            PostgresDecoder::Box(ref decoder) => decoder.name(),
+            PostgresDecoder::Circle(ref decoder) => decoder.name(),
+            PostgresDecoder::Path(ref decoder) => decoder.name(),
+            PostgresDecoder::Polygon(ref decoder) => decoder.name(),
+            PostgresDecoder::BitString(ref decoder) => decoder.name(),
+            PostgresDecoder::TsVector(ref decoder) => decoder.name(),
+            PostgresDecoder::TsQuery(ref decoder) => decoder.name(),
+            PostgresDecoder::Range(ref decoder) => decoder.name(),
+            PostgresDecoder::Multirange(ref decoder) => decoder.name(),
             PostgresDecoder::Tid(ref decoder) => decoder.name(),
             PostgresDecoder::String(ref decoder) => decoder.name(),
             PostgresDecoder::Binary(ref decoder) => decoder.name(),
@@ -983,6 +1591,18 @@ impl PostgresDecoder {
             PostgresDecoder::MacAddr(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::MacAddr8(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::Inet(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Point(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Line(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Lseg(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Box(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Circle(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Path(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Polygon(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::BitString(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::TsVector(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::TsQuery(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Range(ref mut decoder) => decoder.finish(column_len),
+            PostgresDecoder::Multirange(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::Tid(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::String(ref mut decoder) => decoder.finish(column_len),
             PostgresDecoder::Binary(ref mut decoder) => decoder.finish(column_len),

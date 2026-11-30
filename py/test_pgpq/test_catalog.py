@@ -42,7 +42,7 @@ ALTER TABLE catalog_test.accounts DROP COLUMN dropped;
 INSERT INTO catalog_test.accounts VALUES
     (1, 'a', 1.50, 3, '{"k": 1}', ARRAY['x', NULL], '2024-01-01 00:00+00'),
     (2, NULL, -2, NULL, NULL, NULL, NULL);
-CREATE TABLE catalog_test.places (id int4 NOT NULL, location point);
+CREATE TABLE catalog_test.grants (id int4 NOT NULL, grant_item aclitem);
 """
 
 ACCOUNTS_SCHEMA = PostgresSchema(
@@ -127,8 +127,8 @@ def test_schemas_for_tables_uses_the_search_path(cursor: Any) -> None:
 
 
 def test_type_without_a_decoder_names_the_column(cursor: Any) -> None:
-    with pytest.raises(ValueError, match="point.*location"):
-        pgpq.schemas_for_tables(cursor, ["catalog_test.places"])
+    with pytest.raises(ValueError, match="aclitem.*grant_item"):
+        pgpq.schemas_for_tables(cursor, ["catalog_test.grants"])
 
 
 def test_unknown_table_raises(cursor: Any) -> None:

@@ -2,23 +2,34 @@
 
 use arrow_array::cast::AsArray;
 use arrow_array::{self, Array, ArrayRef, ArrowNativeTypeOp, GenericListArray, OffsetSizeTrait};
-use arrow_schema::{DataType, Field, IntervalUnit, TimeUnit};
+use arrow_schema::{DataType, Field, Fields, IntervalUnit, TimeUnit};
 use bytes::{BufMut, BytesMut};
 use enum_dispatch::enum_dispatch;
+use std::collections::HashMap;
 use std::{any::type_name, convert::identity, sync::Arc};
 
 use crate::array::{ArrayHeader, ArrayShape, ListLevels};
+use crate::bit_string::is_bit_string_struct;
 use crate::error::ErrorKind;
+use crate::geometric::{geometric_type, point_fields};
 use crate::inet::{is_inet_struct, PgInet, ADDRESS_FIELD, NETMASK_BITS_FIELD};
 use crate::interval::{
     is_interval_struct, PgInterval, DAYS_FIELD, INTERVAL_SIZE, MICROSECONDS_FIELD, MONTHS_FIELD,
 };
 use crate::numeric::string_to_numeric;
 use crate::pg_schema::{
-    Column, OidKind, PostgresType, TypeSize, MAX_ARRAY_DIMENSIONS, PG_TYPE_METADATA_KEY,
+    Column, OidKind, PostgresType, RangeKind, TypeSize, MAX_ARRAY_DIMENSIONS, PG_TYPE_METADATA_KEY,
 };
+use crate::range::{range_element, LOWER_FIELD};
+use crate::struct_fields::fields_match;
+use crate::text_search::{is_lexeme_struct, is_tsquery_node_struct};
 use crate::tid::{is_tid_struct, PgTid, BLOCK_FIELD, OFFSET_FIELD, TID_SIZE};
 use crate::timetz::{is_timetz_struct, PgTimeTz, TIMETZ_SIZE, TIME_FIELD, UTC_OFFSET_FIELD};
+use crate::value_encoders::{
+    BitStringColumn, BoxColumn, CircleColumn, ColumnEncoder, LineColumn, LsegColumn,
+    MultirangeEncoder, PathColumn, PointColumn, PolygonColumn, RangeEncoder, TsQueryColumn,
+    TsVectorColumn,
+};
 
 #[inline]
 pub(crate) fn downcast_checked<'a, T: 'static>(
@@ -74,6 +85,18 @@ pub enum Encoder<'a> {
     FixedSizeBinary(FixedSizeBinaryEncoder<'a>),
     Inet(InetEncoder<'a>),
     Tid(TidEncoder<'a>),
+    Point(ColumnEncoder<'a, PointColumn<'a>>),
+    Line(ColumnEncoder<'a, LineColumn<'a>>),
+    Lseg(ColumnEncoder<'a, LsegColumn<'a>>),
+    Box(ColumnEncoder<'a, BoxColumn<'a>>),
+    Circle(ColumnEncoder<'a, CircleColumn<'a>>),
+    Path(ColumnEncoder<'a, PathColumn<'a>>),
+    Polygon(ColumnEncoder<'a, PolygonColumn<'a>>),
+    BitString(ColumnEncoder<'a, BitStringColumn<'a>>),
+    TsVector(ColumnEncoder<'a, TsVectorColumn<'a>>),
+    TsQuery(ColumnEncoder<'a, TsQueryColumn<'a>>),
+    Range(RangeEncoder<'a>),
+    Multirange(MultirangeEncoder<'a>),
     Binary(BinaryEncoder<'a>),
     LargeBinary(LargeBinaryEncoder<'a>),
     String(StringEncoder<'a>),
@@ -1357,13 +1380,14 @@ impl_encoder_builder_stateless_with_field!(
 /// one of several types that share an Arrow type.
 ///
 /// new takes the output from the field's pg_type metadata when it names an
-/// allowed type, and otherwise the default, or fails when there is none.
+/// allowed type, and otherwise the default for the field, or fails when there
+/// is none.
 macro_rules! impl_encoder_builder_output {
     ($struct_name:ident, $default:expr, $allowed:expr, $check_data_type:expr) => {
         impl $struct_name {
             pub fn new(field: Arc<Field>) -> Result<Self, ErrorKind> {
                 let output = metadata_output(&field, &$allowed)
-                    .or($default)
+                    .or_else(|| $default(&field))
                     .ok_or_else(|| ErrorKind::unsupported_metadata_output(&field, &$allowed))?;
                 Self::new_with_output(field, output)
             }
@@ -1431,7 +1455,7 @@ pub struct FixedSizeBinaryEncoderBuilder {
 }
 impl_encoder_builder_output!(
     FixedSizeBinaryEncoderBuilder,
-    Some(PostgresType::Bytea),
+    |_: &Field| Some(PostgresType::Bytea),
     FIXED_SIZE_BINARY_OUTPUTS,
     // bytea takes any width, and the others only their own.
     |dt: &DataType, output: &PostgresType| match output {
@@ -1476,7 +1500,7 @@ pub struct OidEncoderBuilder {
 }
 impl_encoder_builder_output!(
     OidEncoderBuilder,
-    Some(PostgresType::Oid(OidKind::Oid)),
+    |_: &Field| Some(PostgresType::Oid(OidKind::Oid)),
     OidKind::ALL.map(PostgresType::Oid),
     |dt: &DataType, _: &PostgresType| matches!(dt, DataType::UInt32)
 );
@@ -1507,7 +1531,7 @@ pub struct UInt64EncoderBuilder {
 }
 impl_encoder_builder_output!(
     UInt64EncoderBuilder,
-    None,
+    |_: &Field| None,
     [PostgresType::Xid8, PostgresType::PgLsn],
     |dt: &DataType, _: &PostgresType| matches!(dt, DataType::UInt64)
 );
@@ -1536,7 +1560,7 @@ pub struct InetEncoderBuilder {
 }
 impl_encoder_builder_output!(
     InetEncoderBuilder,
-    Some(PostgresType::Inet),
+    |_: &Field| Some(PostgresType::Inet),
     [PostgresType::Inet, PostgresType::Cidr],
     |dt: &DataType, _: &PostgresType| matches!(dt, DataType::Struct(fields) if is_inet_struct(fields))
 );
@@ -1634,6 +1658,343 @@ impl BuildEncoder for TidEncoderBuilder {
     fn schema(&self) -> Column {
         Column {
             data_type: PostgresType::Tid,
+            nullable: self.field.is_nullable(),
+        }
+    }
+    fn field(&self) -> Arc<Field> {
+        self.field.clone()
+    }
+}
+
+/// The geometric types, which a column's shape tells apart, except a
+/// polygon, which is a list of points and needs its pg_type metadata.
+const GEOMETRIC_OUTPUTS: [PostgresType; 7] = [
+    PostgresType::Point,
+    PostgresType::Line,
+    PostgresType::Lseg,
+    PostgresType::Box,
+    PostgresType::Path,
+    PostgresType::Polygon,
+    PostgresType::Circle,
+];
+
+/// Whether an Arrow type is a list of point structs.
+fn is_point_list(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::List(item)
+        if matches!(item.data_type(), DataType::Struct(fields) if fields_match(fields, &point_fields())))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeometricEncoderBuilder {
+    field: Arc<Field>,
+    output: PostgresType,
+}
+impl_encoder_builder_output!(
+    GeometricEncoderBuilder,
+    |field: &Field| match field.data_type() {
+        DataType::Struct(fields) => geometric_type(fields),
+        _ => None,
+    },
+    GEOMETRIC_OUTPUTS,
+    |dt: &DataType, output: &PostgresType| match dt {
+        DataType::Struct(fields) => geometric_type(fields).as_ref() == Some(output),
+        list => *output == PostgresType::Polygon && is_point_list(list),
+    }
+);
+
+impl BuildEncoder for GeometricEncoderBuilder {
+    fn try_new<'a, 'b: 'a>(&'b self, arr: &'a dyn Array) -> Result<Encoder<'a>, ErrorKind> {
+        let field = self.field.name();
+        let encoder = match self.output {
+            PostgresType::Point => Encoder::Point(ColumnEncoder::new(arr, field)?),
+            PostgresType::Line => Encoder::Line(ColumnEncoder::new(arr, field)?),
+            PostgresType::Lseg => Encoder::Lseg(ColumnEncoder::new(arr, field)?),
+            PostgresType::Box => Encoder::Box(ColumnEncoder::new(arr, field)?),
+            PostgresType::Path => Encoder::Path(ColumnEncoder::new(arr, field)?),
+            PostgresType::Polygon => Encoder::Polygon(ColumnEncoder::new(arr, field)?),
+            PostgresType::Circle => Encoder::Circle(ColumnEncoder::new(arr, field)?),
+            ref other => {
+                return Err(ErrorKind::unsupported_encoding(
+                    field,
+                    other,
+                    &GEOMETRIC_OUTPUTS,
+                ))
+            }
+        };
+        Ok(encoder)
+    }
+    fn schema(&self) -> Column {
+        Column {
+            data_type: self.output.clone(),
+            nullable: self.field.is_nullable(),
+        }
+    }
+    fn field(&self) -> Arc<Field> {
+        self.field.clone()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BitStringEncoderBuilder {
+    field: Arc<Field>,
+    output: PostgresType,
+}
+impl_encoder_builder_output!(
+    BitStringEncoderBuilder,
+    // varbit holds a bit string of any length, and bit only its declared one.
+    |_: &Field| Some(PostgresType::VarBit),
+    [PostgresType::Bit, PostgresType::VarBit],
+    |dt: &DataType, _: &PostgresType| matches!(dt, DataType::Struct(fields) if is_bit_string_struct(fields))
+);
+
+impl BuildEncoder for BitStringEncoderBuilder {
+    fn try_new<'a, 'b: 'a>(&'b self, arr: &'a dyn Array) -> Result<Encoder<'a>, ErrorKind> {
+        Ok(Encoder::BitString(ColumnEncoder::new(
+            arr,
+            self.field.name(),
+        )?))
+    }
+    fn schema(&self) -> Column {
+        Column {
+            data_type: self.output.clone(),
+            nullable: self.field.is_nullable(),
+        }
+    }
+    fn field(&self) -> Arc<Field> {
+        self.field.clone()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TsVectorEncoderBuilder {
+    field: Arc<Field>,
+}
+
+impl TsVectorEncoderBuilder {
+    pub fn new(field: Arc<Field>) -> Result<Self, ErrorKind> {
+        match field.data_type() {
+            DataType::List(item) if matches!(item.data_type(), DataType::Struct(fields) if is_lexeme_struct(fields)) => {
+                Ok(Self { field })
+            }
+            other => Err(ErrorKind::FieldTypeNotSupported {
+                encoder: "TsVectorEncoderBuilder".to_string(),
+                tp: other.clone(),
+                field: field.name().clone(),
+            }),
+        }
+    }
+}
+
+impl BuildEncoder for TsVectorEncoderBuilder {
+    fn try_new<'a, 'b: 'a>(&'b self, arr: &'a dyn Array) -> Result<Encoder<'a>, ErrorKind> {
+        Ok(Encoder::TsVector(ColumnEncoder::new(
+            arr,
+            self.field.name(),
+        )?))
+    }
+    fn schema(&self) -> Column {
+        Column {
+            data_type: PostgresType::TsVector,
+            nullable: self.field.is_nullable(),
+        }
+    }
+    fn field(&self) -> Arc<Field> {
+        self.field.clone()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TsQueryEncoderBuilder {
+    field: Arc<Field>,
+}
+
+impl TsQueryEncoderBuilder {
+    pub fn new(field: Arc<Field>) -> Result<Self, ErrorKind> {
+        match field.data_type() {
+            DataType::List(item) if matches!(item.data_type(), DataType::Struct(fields) if is_tsquery_node_struct(fields)) => {
+                Ok(Self { field })
+            }
+            other => Err(ErrorKind::FieldTypeNotSupported {
+                encoder: "TsQueryEncoderBuilder".to_string(),
+                tp: other.clone(),
+                field: field.name().clone(),
+            }),
+        }
+    }
+}
+
+impl BuildEncoder for TsQueryEncoderBuilder {
+    fn try_new<'a, 'b: 'a>(&'b self, arr: &'a dyn Array) -> Result<Encoder<'a>, ErrorKind> {
+        Ok(Encoder::TsQuery(ColumnEncoder::new(
+            arr,
+            self.field.name(),
+        )?))
+    }
+    fn schema(&self) -> Column {
+        Column {
+            data_type: PostgresType::TsQuery,
+            nullable: self.field.is_nullable(),
+        }
+    }
+    fn field(&self) -> Arc<Field> {
+        self.field.clone()
+    }
+}
+
+/// The range struct of a range field, or of a multirange field's list.
+fn range_struct(data_type: &DataType) -> Option<&Fields> {
+    match data_type {
+        DataType::Struct(fields) if range_element(fields).is_some() => Some(fields),
+        DataType::List(item) => range_struct(item.data_type()),
+        _ => None,
+    }
+}
+
+/// The range kind of a range or multirange field: the one its pg_type
+/// metadata names, or else the one whose bounds have the field's bound type.
+fn range_kind(field: &Field) -> Result<RangeKind, ErrorKind> {
+    let from_metadata = field
+        .metadata()
+        .get(PG_TYPE_METADATA_KEY)
+        .and_then(|typname| PostgresType::from_typname(typname, field).ok())
+        .and_then(|pg_type| match pg_type {
+            PostgresType::Range(kind) | PostgresType::Multirange(kind) => Some(kind),
+            _ => None,
+        });
+    from_metadata
+        .or_else(|| {
+            range_struct(field.data_type())
+                .and_then(range_element)
+                .and_then(RangeKind::from_element_type)
+        })
+        .ok_or_else(|| {
+            ErrorKind::type_unsupported(
+                field.name(),
+                field.data_type(),
+                "a range's bounds must be int4, int8, numeric text, date or timestamp",
+            )
+        })
+}
+
+/// The encoder builder of a range's bounds: the bound field, with the range
+/// element's Postgres type in its metadata, so numeric bounds are written as
+/// numeric rather than text.
+fn range_element_builder(field: &Field, kind: &RangeKind) -> Result<EncoderBuilder, ErrorKind> {
+    let bound = range_struct(field.data_type())
+        .and_then(|fields| fields.find(LOWER_FIELD))
+        .map(|(_, bound)| bound.as_ref().clone())
+        .ok_or_else(|| {
+            ErrorKind::type_unsupported(field.name(), field.data_type(), "not a range")
+        })?;
+    let typname = kind.element().typname().unwrap_or_default();
+    let bound = bound.with_metadata(HashMap::from([(PG_TYPE_METADATA_KEY.to_string(), typname)]));
+    EncoderBuilder::try_new(Arc::new(bound))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RangeEncoderBuilder {
+    field: Arc<Field>,
+    output: PostgresType,
+    element: Arc<EncoderBuilder>,
+}
+
+impl RangeEncoderBuilder {
+    pub fn new(field: Arc<Field>) -> Result<Self, ErrorKind> {
+        let kind = range_kind(&field)?;
+        Self::new_with_output(field, PostgresType::Range(kind))
+    }
+
+    pub fn new_with_output(field: Arc<Field>, output: PostgresType) -> Result<Self, ErrorKind> {
+        let PostgresType::Range(kind) = &output else {
+            return Err(ErrorKind::unsupported_encoding(field.name(), &output, &[]));
+        };
+
+        // A range is a struct of bounds and flags.
+        if !matches!(field.data_type(), DataType::Struct(fields) if range_element(fields).is_some())
+        {
+            return Err(ErrorKind::FieldTypeNotSupported {
+                encoder: "RangeEncoderBuilder".to_string(),
+                tp: field.data_type().clone(),
+                field: field.name().clone(),
+            });
+        }
+
+        let element = Arc::new(range_element_builder(&field, kind)?);
+        Ok(Self {
+            field,
+            output,
+            element,
+        })
+    }
+}
+
+impl BuildEncoder for RangeEncoderBuilder {
+    fn try_new<'a, 'b: 'a>(&'b self, arr: &'a dyn Array) -> Result<Encoder<'a>, ErrorKind> {
+        Ok(Encoder::Range(RangeEncoder::new(
+            arr,
+            &self.element,
+            self.field.name(),
+        )?))
+    }
+    fn schema(&self) -> Column {
+        Column {
+            data_type: self.output.clone(),
+            nullable: self.field.is_nullable(),
+        }
+    }
+    fn field(&self) -> Arc<Field> {
+        self.field.clone()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultirangeEncoderBuilder {
+    field: Arc<Field>,
+    output: PostgresType,
+    element: Arc<EncoderBuilder>,
+}
+
+impl MultirangeEncoderBuilder {
+    pub fn new(field: Arc<Field>) -> Result<Self, ErrorKind> {
+        let kind = range_kind(&field)?;
+        Self::new_with_output(field, PostgresType::Multirange(kind))
+    }
+
+    pub fn new_with_output(field: Arc<Field>, output: PostgresType) -> Result<Self, ErrorKind> {
+        let PostgresType::Multirange(kind) = &output else {
+            return Err(ErrorKind::unsupported_encoding(field.name(), &output, &[]));
+        };
+
+        // A multirange is a list of range structs.
+        if !matches!(field.data_type(), DataType::List(item) if range_struct(item.data_type()).is_some())
+        {
+            return Err(ErrorKind::FieldTypeNotSupported {
+                encoder: "MultirangeEncoderBuilder".to_string(),
+                tp: field.data_type().clone(),
+                field: field.name().clone(),
+            });
+        }
+
+        let element = Arc::new(range_element_builder(&field, kind)?);
+        Ok(Self {
+            field,
+            output,
+            element,
+        })
+    }
+}
+
+impl BuildEncoder for MultirangeEncoderBuilder {
+    fn try_new<'a, 'b: 'a>(&'b self, arr: &'a dyn Array) -> Result<Encoder<'a>, ErrorKind> {
+        Ok(Encoder::Multirange(MultirangeEncoder::new(
+            arr,
+            &self.element,
+            self.field.name(),
+        )?))
+    }
+    fn schema(&self) -> Column {
+        Column {
+            data_type: self.output.clone(),
             nullable: self.field.is_nullable(),
         }
     }
@@ -1996,6 +2357,12 @@ pub enum EncoderBuilder {
     FixedSizeBinary(FixedSizeBinaryEncoderBuilder),
     Inet(InetEncoderBuilder),
     Tid(TidEncoderBuilder),
+    Geometric(GeometricEncoderBuilder),
+    BitString(BitStringEncoderBuilder),
+    TsVector(TsVectorEncoderBuilder),
+    TsQuery(TsQueryEncoderBuilder),
+    Range(RangeEncoderBuilder),
+    Multirange(MultirangeEncoderBuilder),
     String(StringEncoderBuilder),
     LargeString(LargeStringEncoderBuilder),
     Binary(BinaryEncoderBuilder),
@@ -2150,6 +2517,29 @@ impl EncoderBuilder {
             DataType::LargeBinary => Self::LargeBinary(LargeBinaryEncoderBuilder { field }),
             DataType::FixedSizeBinary(_) => {
                 Self::FixedSizeBinary(FixedSizeBinaryEncoderBuilder::new(field)?)
+            }
+            DataType::Struct(fields) if geometric_type(fields).is_some() => {
+                Self::Geometric(GeometricEncoderBuilder::new(field)?)
+            }
+            DataType::Struct(fields) if is_bit_string_struct(fields) => {
+                Self::BitString(BitStringEncoderBuilder::new(field)?)
+            }
+            DataType::Struct(fields) if range_element(fields).is_some() => {
+                Self::Range(RangeEncoderBuilder::new(field)?)
+            }
+            // A list of points is a point[] unless its metadata says polygon,
+            // and a list of ranges a range[] unless it says multirange.
+            DataType::List(_) if metadata_type == Some(PostgresType::Polygon) => {
+                Self::Geometric(GeometricEncoderBuilder::new(field)?)
+            }
+            DataType::List(_) if matches!(metadata_type, Some(PostgresType::Multirange(_))) => {
+                Self::Multirange(MultirangeEncoderBuilder::new(field)?)
+            }
+            DataType::List(item) if matches!(item.data_type(), DataType::Struct(fields) if is_lexeme_struct(fields)) => {
+                Self::TsVector(TsVectorEncoderBuilder::new(field)?)
+            }
+            DataType::List(item) if matches!(item.data_type(), DataType::Struct(fields) if is_tsquery_node_struct(fields)) => {
+                Self::TsQuery(TsQueryEncoderBuilder::new(field)?)
             }
             DataType::List(items) => {
                 let levels = list_levels(&field, items)?;

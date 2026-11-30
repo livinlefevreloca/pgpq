@@ -56,8 +56,8 @@ fn test_schema_from_catalog_rows() {
 fn test_catalog_types_without_a_decoder_name_the_column() {
     let cases = [
         catalog_column("embedding", "public", "vector", true),
-        catalog_column("location", "pg_catalog", "point", true),
-        catalog_column("locations", "pg_catalog", "_point", true),
+        catalog_column("grant", "pg_catalog", "aclitem", true),
+        catalog_column("grants", "pg_catalog", "_aclitem", true),
     ];
     for row in cases {
         let error = PostgresSchema::from_catalog(std::slice::from_ref(&row), "UTC").unwrap_err();
