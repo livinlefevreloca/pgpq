@@ -6,6 +6,9 @@ use pyo3::types::PyNotImplemented;
 
 macro_rules! impl_simple {
     ($struct:ident, $pg_type:expr) => {
+        impl_simple!($struct, $pg_type, stringify!($struct));
+    };
+    ($struct:ident, $pg_type:expr, $py_name:expr) => {
         #[pymethods]
         impl $struct {
             #[new]
@@ -50,7 +53,7 @@ macro_rules! impl_simple {
         }
         impl PythonRepr for $struct {
             fn py_repr(&self, _py: Python) -> String {
-                format!("{}()", stringify!($struct))
+                format!("{}()", $py_name)
             }
         }
     };
@@ -194,6 +197,252 @@ impl PythonRepr for TimestampTz {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Interval;
 impl_simple!(Interval, pgpq::pg_schema::PostgresType::Interval);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Int4Range;
+impl_simple!(
+    Int4Range,
+    pgpq::pg_schema::PostgresType::Range(pgpq::pg_schema::RangeKind::Int4)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Int8Range;
+impl_simple!(
+    Int8Range,
+    pgpq::pg_schema::PostgresType::Range(pgpq::pg_schema::RangeKind::Int8)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct NumRange;
+impl_simple!(
+    NumRange,
+    pgpq::pg_schema::PostgresType::Range(pgpq::pg_schema::RangeKind::Numeric)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DateRange;
+impl_simple!(
+    DateRange,
+    pgpq::pg_schema::PostgresType::Range(pgpq::pg_schema::RangeKind::Date)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct TsRange;
+impl_simple!(
+    TsRange,
+    pgpq::pg_schema::PostgresType::Range(pgpq::pg_schema::RangeKind::Timestamp)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Int4Multirange;
+impl_simple!(
+    Int4Multirange,
+    pgpq::pg_schema::PostgresType::Multirange(pgpq::pg_schema::RangeKind::Int4)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Int8Multirange;
+impl_simple!(
+    Int8Multirange,
+    pgpq::pg_schema::PostgresType::Multirange(pgpq::pg_schema::RangeKind::Int8)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct NumMultirange;
+impl_simple!(
+    NumMultirange,
+    pgpq::pg_schema::PostgresType::Multirange(pgpq::pg_schema::RangeKind::Numeric)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DateMultirange;
+impl_simple!(
+    DateMultirange,
+    pgpq::pg_schema::PostgresType::Multirange(pgpq::pg_schema::RangeKind::Date)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct TsMultirange;
+impl_simple!(
+    TsMultirange,
+    pgpq::pg_schema::PostgresType::Multirange(pgpq::pg_schema::RangeKind::Timestamp)
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct TsVector;
+impl_simple!(TsVector, pgpq::pg_schema::PostgresType::TsVector);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct TsQuery;
+impl_simple!(TsQuery, pgpq::pg_schema::PostgresType::TsQuery);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Point;
+impl_simple!(Point, pgpq::pg_schema::PostgresType::Point);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Line;
+impl_simple!(Line, pgpq::pg_schema::PostgresType::Line);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lseg;
+impl_simple!(Lseg, pgpq::pg_schema::PostgresType::Lseg);
+
+/// box, named GeometricBox in Rust so it does not hide Rust's Box.
+#[pyclass(module = "pgpq._pgpq", name = "Box")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeometricBox;
+impl_simple!(GeometricBox, pgpq::pg_schema::PostgresType::Box, "Box");
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Path;
+impl_simple!(Path, pgpq::pg_schema::PostgresType::Path);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Polygon;
+impl_simple!(Polygon, pgpq::pg_schema::PostgresType::Polygon);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Circle;
+impl_simple!(Circle, pgpq::pg_schema::PostgresType::Circle);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bit;
+impl_simple!(Bit, pgpq::pg_schema::PostgresType::Bit);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct VarBit;
+impl_simple!(VarBit, pgpq::pg_schema::PostgresType::VarBit);
+
+/// tstzrange, whose bounds decode in the given time zone.
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct TstzRange {
+    #[pyo3(get)]
+    timezone: String,
+}
+
+#[pymethods]
+impl TstzRange {
+    #[new]
+    #[pyo3(signature = (timezone = "UTC".to_string()))]
+    fn new(timezone: String) -> Self {
+        Self { timezone }
+    }
+    fn __repr__(&self, py: Python) -> String {
+        self.py_repr(py)
+    }
+    fn __str__(&self, py: Python) -> String {
+        self.__repr__(py)
+    }
+    fn __richcmp__(&self, other: &Self, op: CompareOp, py: Python<'_>) -> PyResult<PyObject> {
+        let res = match op {
+            CompareOp::Eq => (self == other)
+                .into_pyobject(py)?
+                .to_owned()
+                .into_any()
+                .unbind(),
+            CompareOp::Ne => (self != other)
+                .into_pyobject(py)?
+                .to_owned()
+                .into_any()
+                .unbind(),
+            _ => PyNotImplemented::get(py).to_owned().into_any().unbind(),
+        };
+        Ok(res)
+    }
+    fn ddl(&self) -> Option<String> {
+        Some("TSTZRANGE".to_string())
+    }
+}
+
+impl From<TstzRange> for pgpq::pg_schema::PostgresType {
+    fn from(val: TstzRange) -> Self {
+        pgpq::pg_schema::PostgresType::Range(pgpq::pg_schema::RangeKind::TimestampTz(val.timezone))
+    }
+}
+
+impl PythonRepr for TstzRange {
+    fn py_repr(&self, _py: Python) -> String {
+        format!("TstzRange({:?})", self.timezone)
+    }
+}
+
+/// tstzmultirange, whose bounds decode in the given time zone.
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct TstzMultirange {
+    #[pyo3(get)]
+    timezone: String,
+}
+
+#[pymethods]
+impl TstzMultirange {
+    #[new]
+    #[pyo3(signature = (timezone = "UTC".to_string()))]
+    fn new(timezone: String) -> Self {
+        Self { timezone }
+    }
+    fn __repr__(&self, py: Python) -> String {
+        self.py_repr(py)
+    }
+    fn __str__(&self, py: Python) -> String {
+        self.__repr__(py)
+    }
+    fn __richcmp__(&self, other: &Self, op: CompareOp, py: Python<'_>) -> PyResult<PyObject> {
+        let res = match op {
+            CompareOp::Eq => (self == other)
+                .into_pyobject(py)?
+                .to_owned()
+                .into_any()
+                .unbind(),
+            CompareOp::Ne => (self != other)
+                .into_pyobject(py)?
+                .to_owned()
+                .into_any()
+                .unbind(),
+            _ => PyNotImplemented::get(py).to_owned().into_any().unbind(),
+        };
+        Ok(res)
+    }
+    fn ddl(&self) -> Option<String> {
+        Some("TSTZMULTIRANGE".to_string())
+    }
+}
+
+impl From<TstzMultirange> for pgpq::pg_schema::PostgresType {
+    fn from(val: TstzMultirange) -> Self {
+        pgpq::pg_schema::PostgresType::Multirange(pgpq::pg_schema::RangeKind::TimestampTz(
+            val.timezone,
+        ))
+    }
+}
+
+impl PythonRepr for TstzMultirange {
+    fn py_repr(&self, _py: Python) -> String {
+        format!("TstzMultirange({:?})", self.timezone)
+    }
+}
 
 #[pyclass(module = "pgpq._pgpq")]
 #[derive(Debug, Clone, PartialEq)]
@@ -462,6 +711,29 @@ pub enum PostgresType {
     Timestamp(Timestamp),
     TimestampTz(TimestampTz),
     Interval(Interval),
+    Int4Range(Int4Range),
+    Int8Range(Int8Range),
+    NumRange(NumRange),
+    DateRange(DateRange),
+    TsRange(TsRange),
+    Int4Multirange(Int4Multirange),
+    Int8Multirange(Int8Multirange),
+    NumMultirange(NumMultirange),
+    DateMultirange(DateMultirange),
+    TsMultirange(TsMultirange),
+    TsVector(TsVector),
+    TsQuery(TsQuery),
+    Point(Point),
+    Line(Line),
+    Lseg(Lseg),
+    Box(GeometricBox),
+    Path(Path),
+    Polygon(Polygon),
+    Circle(Circle),
+    Bit(Bit),
+    VarBit(VarBit),
+    TstzRange(TstzRange),
+    TstzMultirange(TstzMultirange),
     TimeTz(TimeTz),
     Name(Name),
     Xml(Xml),
@@ -514,6 +786,29 @@ impl From<PostgresType> for pgpq::pg_schema::PostgresType {
             PostgresType::Timestamp(inner) => inner.into(),
             PostgresType::TimestampTz(inner) => inner.into(),
             PostgresType::Interval(inner) => inner.into(),
+            PostgresType::Int4Range(inner) => inner.into(),
+            PostgresType::Int8Range(inner) => inner.into(),
+            PostgresType::NumRange(inner) => inner.into(),
+            PostgresType::DateRange(inner) => inner.into(),
+            PostgresType::TsRange(inner) => inner.into(),
+            PostgresType::Int4Multirange(inner) => inner.into(),
+            PostgresType::Int8Multirange(inner) => inner.into(),
+            PostgresType::NumMultirange(inner) => inner.into(),
+            PostgresType::DateMultirange(inner) => inner.into(),
+            PostgresType::TsMultirange(inner) => inner.into(),
+            PostgresType::TsVector(inner) => inner.into(),
+            PostgresType::TsQuery(inner) => inner.into(),
+            PostgresType::Point(inner) => inner.into(),
+            PostgresType::Line(inner) => inner.into(),
+            PostgresType::Lseg(inner) => inner.into(),
+            PostgresType::Box(inner) => inner.into(),
+            PostgresType::Path(inner) => inner.into(),
+            PostgresType::Polygon(inner) => inner.into(),
+            PostgresType::Circle(inner) => inner.into(),
+            PostgresType::Bit(inner) => inner.into(),
+            PostgresType::VarBit(inner) => inner.into(),
+            PostgresType::TstzRange(inner) => inner.into(),
+            PostgresType::TstzMultirange(inner) => inner.into(),
             PostgresType::TimeTz(inner) => inner.into(),
             PostgresType::Name(inner) => inner.into(),
             PostgresType::Xml(inner) => inner.into(),
@@ -570,6 +865,53 @@ impl From<pgpq::pg_schema::PostgresType> for PostgresType {
                 PostgresType::TimestampTz(TimestampTz { timezone })
             }
             pgpq::pg_schema::PostgresType::Interval => PostgresType::Interval(Interval),
+            pgpq::pg_schema::PostgresType::Range(pgpq::pg_schema::RangeKind::Int4) => {
+                PostgresType::Int4Range(Int4Range)
+            }
+            pgpq::pg_schema::PostgresType::Range(pgpq::pg_schema::RangeKind::Int8) => {
+                PostgresType::Int8Range(Int8Range)
+            }
+            pgpq::pg_schema::PostgresType::Range(pgpq::pg_schema::RangeKind::Numeric) => {
+                PostgresType::NumRange(NumRange)
+            }
+            pgpq::pg_schema::PostgresType::Range(pgpq::pg_schema::RangeKind::Date) => {
+                PostgresType::DateRange(DateRange)
+            }
+            pgpq::pg_schema::PostgresType::Range(pgpq::pg_schema::RangeKind::Timestamp) => {
+                PostgresType::TsRange(TsRange)
+            }
+            pgpq::pg_schema::PostgresType::Multirange(pgpq::pg_schema::RangeKind::Int4) => {
+                PostgresType::Int4Multirange(Int4Multirange)
+            }
+            pgpq::pg_schema::PostgresType::Multirange(pgpq::pg_schema::RangeKind::Int8) => {
+                PostgresType::Int8Multirange(Int8Multirange)
+            }
+            pgpq::pg_schema::PostgresType::Multirange(pgpq::pg_schema::RangeKind::Numeric) => {
+                PostgresType::NumMultirange(NumMultirange)
+            }
+            pgpq::pg_schema::PostgresType::Multirange(pgpq::pg_schema::RangeKind::Date) => {
+                PostgresType::DateMultirange(DateMultirange)
+            }
+            pgpq::pg_schema::PostgresType::Multirange(pgpq::pg_schema::RangeKind::Timestamp) => {
+                PostgresType::TsMultirange(TsMultirange)
+            }
+            pgpq::pg_schema::PostgresType::TsVector => PostgresType::TsVector(TsVector),
+            pgpq::pg_schema::PostgresType::TsQuery => PostgresType::TsQuery(TsQuery),
+            pgpq::pg_schema::PostgresType::Point => PostgresType::Point(Point),
+            pgpq::pg_schema::PostgresType::Line => PostgresType::Line(Line),
+            pgpq::pg_schema::PostgresType::Lseg => PostgresType::Lseg(Lseg),
+            pgpq::pg_schema::PostgresType::Box => PostgresType::Box(GeometricBox),
+            pgpq::pg_schema::PostgresType::Path => PostgresType::Path(Path),
+            pgpq::pg_schema::PostgresType::Polygon => PostgresType::Polygon(Polygon),
+            pgpq::pg_schema::PostgresType::Circle => PostgresType::Circle(Circle),
+            pgpq::pg_schema::PostgresType::Bit => PostgresType::Bit(Bit),
+            pgpq::pg_schema::PostgresType::VarBit => PostgresType::VarBit(VarBit),
+            pgpq::pg_schema::PostgresType::Range(pgpq::pg_schema::RangeKind::TimestampTz(
+                timezone,
+            )) => PostgresType::TstzRange(TstzRange { timezone }),
+            pgpq::pg_schema::PostgresType::Multirange(pgpq::pg_schema::RangeKind::TimestampTz(
+                timezone,
+            )) => PostgresType::TstzMultirange(TstzMultirange { timezone }),
             pgpq::pg_schema::PostgresType::TimeTz => PostgresType::TimeTz(TimeTz),
             pgpq::pg_schema::PostgresType::Name => PostgresType::Name(Name),
             pgpq::pg_schema::PostgresType::Xml => PostgresType::Xml(Xml),
@@ -655,6 +997,29 @@ impl PythonRepr for PostgresType {
             PostgresType::Timestamp(inner) => inner.py_repr(py),
             PostgresType::TimestampTz(inner) => inner.py_repr(py),
             PostgresType::Interval(inner) => inner.py_repr(py),
+            PostgresType::Int4Range(inner) => inner.py_repr(py),
+            PostgresType::Int8Range(inner) => inner.py_repr(py),
+            PostgresType::NumRange(inner) => inner.py_repr(py),
+            PostgresType::DateRange(inner) => inner.py_repr(py),
+            PostgresType::TsRange(inner) => inner.py_repr(py),
+            PostgresType::Int4Multirange(inner) => inner.py_repr(py),
+            PostgresType::Int8Multirange(inner) => inner.py_repr(py),
+            PostgresType::NumMultirange(inner) => inner.py_repr(py),
+            PostgresType::DateMultirange(inner) => inner.py_repr(py),
+            PostgresType::TsMultirange(inner) => inner.py_repr(py),
+            PostgresType::TsVector(inner) => inner.py_repr(py),
+            PostgresType::TsQuery(inner) => inner.py_repr(py),
+            PostgresType::Point(inner) => inner.py_repr(py),
+            PostgresType::Line(inner) => inner.py_repr(py),
+            PostgresType::Lseg(inner) => inner.py_repr(py),
+            PostgresType::Box(inner) => inner.py_repr(py),
+            PostgresType::Path(inner) => inner.py_repr(py),
+            PostgresType::Polygon(inner) => inner.py_repr(py),
+            PostgresType::Circle(inner) => inner.py_repr(py),
+            PostgresType::Bit(inner) => inner.py_repr(py),
+            PostgresType::VarBit(inner) => inner.py_repr(py),
+            PostgresType::TstzRange(inner) => inner.py_repr(py),
+            PostgresType::TstzMultirange(inner) => inner.py_repr(py),
             PostgresType::TimeTz(inner) => inner.py_repr(py),
             PostgresType::Name(inner) => inner.py_repr(py),
             PostgresType::Xml(inner) => inner.py_repr(py),
@@ -728,6 +1093,41 @@ impl Column {
                 inner.clone().into_pyobject(py)?.into_any().unbind()
             }
             PostgresType::Interval(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Int4Range(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Int8Range(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::NumRange(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::DateRange(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::TsRange(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Int4Multirange(inner) => {
+                inner.clone().into_pyobject(py)?.into_any().unbind()
+            }
+            PostgresType::Int8Multirange(inner) => {
+                inner.clone().into_pyobject(py)?.into_any().unbind()
+            }
+            PostgresType::NumMultirange(inner) => {
+                inner.clone().into_pyobject(py)?.into_any().unbind()
+            }
+            PostgresType::DateMultirange(inner) => {
+                inner.clone().into_pyobject(py)?.into_any().unbind()
+            }
+            PostgresType::TsMultirange(inner) => {
+                inner.clone().into_pyobject(py)?.into_any().unbind()
+            }
+            PostgresType::TsVector(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::TsQuery(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Point(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Line(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Lseg(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Box(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Path(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Polygon(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Circle(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::Bit(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::VarBit(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::TstzRange(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
+            PostgresType::TstzMultirange(inner) => {
+                inner.clone().into_pyobject(py)?.into_any().unbind()
+            }
             PostgresType::TimeTz(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
             PostgresType::Name(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),
             PostgresType::Xml(inner) => inner.clone().into_pyobject(py)?.into_any().unbind(),

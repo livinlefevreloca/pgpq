@@ -379,6 +379,74 @@ impl_passthrough_encoder_builder!(TidEncoderBuilder);
 
 #[pyclass(module = "pgpq._pgpq")]
 #[derive(Debug)]
+pub struct TsVectorEncoderBuilder {
+    field: Py<PyAny>,
+    inner: pgpq::encoders::EncoderBuilder,
+}
+impl_passthrough_encoder_builder!(TsVectorEncoderBuilder);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug)]
+pub struct TsQueryEncoderBuilder {
+    field: Py<PyAny>,
+    inner: pgpq::encoders::EncoderBuilder,
+}
+impl_passthrough_encoder_builder!(TsQueryEncoderBuilder);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug)]
+pub struct GeometricEncoderBuilder {
+    field: Py<PyAny>,
+    output: crate::pg_schema::PostgresType,
+    inner: pgpq::encoders::EncoderBuilder,
+}
+impl_passthrough_encoder_builder_variable_output!(
+    GeometricEncoderBuilder,
+    pgpq::encoders::GeometricEncoderBuilder,
+    pgpq::encoders::EncoderBuilder::Geometric
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug)]
+pub struct BitStringEncoderBuilder {
+    field: Py<PyAny>,
+    output: crate::pg_schema::PostgresType,
+    inner: pgpq::encoders::EncoderBuilder,
+}
+impl_passthrough_encoder_builder_variable_output!(
+    BitStringEncoderBuilder,
+    pgpq::encoders::BitStringEncoderBuilder,
+    pgpq::encoders::EncoderBuilder::BitString
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug)]
+pub struct RangeEncoderBuilder {
+    field: Py<PyAny>,
+    output: crate::pg_schema::PostgresType,
+    inner: pgpq::encoders::EncoderBuilder,
+}
+impl_passthrough_encoder_builder_variable_output!(
+    RangeEncoderBuilder,
+    pgpq::encoders::RangeEncoderBuilder,
+    pgpq::encoders::EncoderBuilder::Range
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug)]
+pub struct MultirangeEncoderBuilder {
+    field: Py<PyAny>,
+    output: crate::pg_schema::PostgresType,
+    inner: pgpq::encoders::EncoderBuilder,
+}
+impl_passthrough_encoder_builder_variable_output!(
+    MultirangeEncoderBuilder,
+    pgpq::encoders::MultirangeEncoderBuilder,
+    pgpq::encoders::EncoderBuilder::Multirange
+);
+
+#[pyclass(module = "pgpq._pgpq")]
+#[derive(Debug)]
 pub struct FixedSizeBinaryEncoderBuilder {
     field: Py<PyAny>,
     output: crate::pg_schema::PostgresType,
@@ -610,6 +678,12 @@ pub enum EncoderBuilder {
     TimeTz(TimeTzEncoderBuilder),
     InternalChar(InternalCharEncoderBuilder),
     Tid(TidEncoderBuilder),
+    TsVector(TsVectorEncoderBuilder),
+    TsQuery(TsQueryEncoderBuilder),
+    Geometric(GeometricEncoderBuilder),
+    BitString(BitStringEncoderBuilder),
+    Range(RangeEncoderBuilder),
+    Multirange(MultirangeEncoderBuilder),
     FixedSizeBinary(FixedSizeBinaryEncoderBuilder),
     Oid(OidEncoderBuilder),
     UInt64(UInt64EncoderBuilder),
@@ -672,6 +746,12 @@ impl<'py> FromPyObject<'py> for EncoderBuilder {
         try_extract_encoder!(ob, TimeTz, TimeTzEncoderBuilder);
         try_extract_encoder!(ob, InternalChar, InternalCharEncoderBuilder);
         try_extract_encoder!(ob, Tid, TidEncoderBuilder);
+        try_extract_encoder!(ob, TsVector, TsVectorEncoderBuilder);
+        try_extract_encoder!(ob, TsQuery, TsQueryEncoderBuilder);
+        try_extract_encoder!(ob, Geometric, GeometricEncoderBuilder, with_output);
+        try_extract_encoder!(ob, BitString, BitStringEncoderBuilder, with_output);
+        try_extract_encoder!(ob, Range, RangeEncoderBuilder, with_output);
+        try_extract_encoder!(ob, Multirange, MultirangeEncoderBuilder, with_output);
         try_extract_encoder!(
             ob,
             FixedSizeBinary,
@@ -720,6 +800,12 @@ impl crate::utils::PythonRepr for EncoderBuilder {
             EncoderBuilder::TimeTz(inner) => inner.py_repr(py),
             EncoderBuilder::InternalChar(inner) => inner.py_repr(py),
             EncoderBuilder::Tid(inner) => inner.py_repr(py),
+            EncoderBuilder::TsVector(inner) => inner.py_repr(py),
+            EncoderBuilder::TsQuery(inner) => inner.py_repr(py),
+            EncoderBuilder::Geometric(inner) => inner.py_repr(py),
+            EncoderBuilder::BitString(inner) => inner.py_repr(py),
+            EncoderBuilder::Range(inner) => inner.py_repr(py),
+            EncoderBuilder::Multirange(inner) => inner.py_repr(py),
             EncoderBuilder::FixedSizeBinary(inner) => inner.py_repr(py),
             EncoderBuilder::Oid(inner) => inner.py_repr(py),
             EncoderBuilder::UInt64(inner) => inner.py_repr(py),
@@ -927,6 +1013,46 @@ impl EncoderBuilder {
                 output: pg_output_type,
                 inner,
             }),
+            pgpq::encoders::EncoderBuilder::TsVector(_) => {
+                EncoderBuilder::TsVector(TsVectorEncoderBuilder {
+                    field: field_obj,
+                    inner,
+                })
+            }
+            pgpq::encoders::EncoderBuilder::TsQuery(_) => {
+                EncoderBuilder::TsQuery(TsQueryEncoderBuilder {
+                    field: field_obj,
+                    inner,
+                })
+            }
+            pgpq::encoders::EncoderBuilder::Geometric(_) => {
+                EncoderBuilder::Geometric(GeometricEncoderBuilder {
+                    field: field_obj,
+                    output: pg_output_type,
+                    inner,
+                })
+            }
+            pgpq::encoders::EncoderBuilder::BitString(_) => {
+                EncoderBuilder::BitString(BitStringEncoderBuilder {
+                    field: field_obj,
+                    output: pg_output_type,
+                    inner,
+                })
+            }
+            pgpq::encoders::EncoderBuilder::Range(_) => {
+                EncoderBuilder::Range(RangeEncoderBuilder {
+                    field: field_obj,
+                    output: pg_output_type,
+                    inner,
+                })
+            }
+            pgpq::encoders::EncoderBuilder::Multirange(_) => {
+                EncoderBuilder::Multirange(MultirangeEncoderBuilder {
+                    field: field_obj,
+                    output: pg_output_type,
+                    inner,
+                })
+            }
             pgpq::encoders::EncoderBuilder::String(_) => {
                 EncoderBuilder::String(StringEncoderBuilder {
                     field: field_obj,
@@ -1136,6 +1262,45 @@ impl From<pgpq::encoders::EncoderBuilder> for EncoderBuilder {
             pgpq::encoders::EncoderBuilder::Inet(inner) => {
                 convert_encoder_builder!(py, inner, value, Inet, InetEncoderBuilder, with_output)
             }
+            pgpq::encoders::EncoderBuilder::TsVector(inner) => {
+                convert_encoder_builder!(py, inner, value, TsVector, TsVectorEncoderBuilder)
+            }
+            pgpq::encoders::EncoderBuilder::TsQuery(inner) => {
+                convert_encoder_builder!(py, inner, value, TsQuery, TsQueryEncoderBuilder)
+            }
+            pgpq::encoders::EncoderBuilder::Geometric(inner) => {
+                convert_encoder_builder!(
+                    py,
+                    inner,
+                    value,
+                    Geometric,
+                    GeometricEncoderBuilder,
+                    with_output
+                )
+            }
+            pgpq::encoders::EncoderBuilder::BitString(inner) => {
+                convert_encoder_builder!(
+                    py,
+                    inner,
+                    value,
+                    BitString,
+                    BitStringEncoderBuilder,
+                    with_output
+                )
+            }
+            pgpq::encoders::EncoderBuilder::Range(inner) => {
+                convert_encoder_builder!(py, inner, value, Range, RangeEncoderBuilder, with_output)
+            }
+            pgpq::encoders::EncoderBuilder::Multirange(inner) => {
+                convert_encoder_builder!(
+                    py,
+                    inner,
+                    value,
+                    Multirange,
+                    MultirangeEncoderBuilder,
+                    with_output
+                )
+            }
             pgpq::encoders::EncoderBuilder::String(inner) => convert_encoder_builder!(
                 py,
                 inner,
@@ -1197,6 +1362,12 @@ impl From<EncoderBuilder> for pgpq::encoders::EncoderBuilder {
             EncoderBuilder::TimeTz(inner) => inner.inner,
             EncoderBuilder::InternalChar(inner) => inner.inner,
             EncoderBuilder::Tid(inner) => inner.inner,
+            EncoderBuilder::TsVector(inner) => inner.inner,
+            EncoderBuilder::TsQuery(inner) => inner.inner,
+            EncoderBuilder::Geometric(inner) => inner.inner,
+            EncoderBuilder::BitString(inner) => inner.inner,
+            EncoderBuilder::Range(inner) => inner.inner,
+            EncoderBuilder::Multirange(inner) => inner.inner,
             EncoderBuilder::FixedSizeBinary(inner) => inner.inner,
             EncoderBuilder::Oid(inner) => inner.inner,
             EncoderBuilder::UInt64(inner) => inner.inner,
@@ -1244,6 +1415,12 @@ impl<'py> IntoPyObject<'py> for EncoderBuilder {
             EncoderBuilder::TimeTz(inner) => Ok(inner.into_pyobject(py)?.into_any()),
             EncoderBuilder::InternalChar(inner) => Ok(inner.into_pyobject(py)?.into_any()),
             EncoderBuilder::Tid(inner) => Ok(inner.into_pyobject(py)?.into_any()),
+            EncoderBuilder::TsVector(inner) => Ok(inner.into_pyobject(py)?.into_any()),
+            EncoderBuilder::TsQuery(inner) => Ok(inner.into_pyobject(py)?.into_any()),
+            EncoderBuilder::Geometric(inner) => Ok(inner.into_pyobject(py)?.into_any()),
+            EncoderBuilder::BitString(inner) => Ok(inner.into_pyobject(py)?.into_any()),
+            EncoderBuilder::Range(inner) => Ok(inner.into_pyobject(py)?.into_any()),
+            EncoderBuilder::Multirange(inner) => Ok(inner.into_pyobject(py)?.into_any()),
             EncoderBuilder::FixedSizeBinary(inner) => Ok(inner.into_pyobject(py)?.into_any()),
             EncoderBuilder::Oid(inner) => Ok(inner.into_pyobject(py)?.into_any()),
             EncoderBuilder::UInt64(inner) => Ok(inner.into_pyobject(py)?.into_any()),

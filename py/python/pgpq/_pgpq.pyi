@@ -60,6 +60,81 @@ class TimestampTz:
 class Interval:
     def ddl(self) -> str | None: ...
 
+class Int4Range:
+    def ddl(self) -> str | None: ...
+
+class Int8Range:
+    def ddl(self) -> str | None: ...
+
+class NumRange:
+    def ddl(self) -> str | None: ...
+
+class DateRange:
+    def ddl(self) -> str | None: ...
+
+class TsRange:
+    def ddl(self) -> str | None: ...
+
+class Int4Multirange:
+    def ddl(self) -> str | None: ...
+
+class Int8Multirange:
+    def ddl(self) -> str | None: ...
+
+class NumMultirange:
+    def ddl(self) -> str | None: ...
+
+class DateMultirange:
+    def ddl(self) -> str | None: ...
+
+class TsMultirange:
+    def ddl(self) -> str | None: ...
+
+class TsVector:
+    def ddl(self) -> str | None: ...
+
+class TsQuery:
+    def ddl(self) -> str | None: ...
+
+class Point:
+    def ddl(self) -> str | None: ...
+
+class Line:
+    def ddl(self) -> str | None: ...
+
+class Lseg:
+    def ddl(self) -> str | None: ...
+
+class Box:
+    def ddl(self) -> str | None: ...
+
+class Path:
+    def ddl(self) -> str | None: ...
+
+class Polygon:
+    def ddl(self) -> str | None: ...
+
+class Circle:
+    def ddl(self) -> str | None: ...
+
+class Bit:
+    def ddl(self) -> str | None: ...
+
+class VarBit:
+    def ddl(self) -> str | None: ...
+
+class TstzRange:
+    def __init__(self, timezone: str = "UTC") -> None: ...
+    @property
+    def timezone(self) -> str: ...
+    def ddl(self) -> str | None: ...
+
+class TstzMultirange:
+    def __init__(self, timezone: str = "UTC") -> None: ...
+    @property
+    def timezone(self) -> str: ...
+    def ddl(self) -> str | None: ...
+
 class TimeTz:
     def ddl(self) -> str | None: ...
 
@@ -187,6 +262,29 @@ PostgresType = Union[
     Timestamp,
     TimestampTz,
     Interval,
+    Int4Range,
+    Int8Range,
+    NumRange,
+    DateRange,
+    TsRange,
+    Int4Multirange,
+    Int8Multirange,
+    NumMultirange,
+    DateMultirange,
+    TsMultirange,
+    TsVector,
+    TsQuery,
+    Point,
+    Line,
+    Lseg,
+    Box,
+    Path,
+    Polygon,
+    Circle,
+    Bit,
+    VarBit,
+    TstzRange,
+    TstzMultirange,
     TimeTz,
     Name,
     Xml,
@@ -340,6 +438,53 @@ class InternalCharEncoderBuilder:
 class TidEncoderBuilder:
     def __init__(self, field: pyarrow.Field) -> None: ...
 
+class TsVectorEncoderBuilder:
+    def __init__(self, field: pyarrow.Field) -> None: ...
+
+class TsQueryEncoderBuilder:
+    def __init__(self, field: pyarrow.Field) -> None: ...
+
+class GeometricEncoderBuilder:
+    def __init__(self, field: pyarrow.Field) -> None: ...
+    @classmethod
+    def new_with_output(
+        cls,
+        field: pyarrow.Field,
+        output: Point | Line | Lseg | Box | Path | Polygon | Circle,
+    ) -> GeometricEncoderBuilder: ...
+
+class BitStringEncoderBuilder:
+    def __init__(self, field: pyarrow.Field) -> None: ...
+    @classmethod
+    def new_with_output(
+        cls, field: pyarrow.Field, output: Bit | VarBit
+    ) -> BitStringEncoderBuilder: ...
+
+class RangeEncoderBuilder:
+    def __init__(self, field: pyarrow.Field) -> None: ...
+    @classmethod
+    def new_with_output(
+        cls,
+        field: pyarrow.Field,
+        output: Int4Range | Int8Range | NumRange | DateRange | TsRange | TstzRange,
+    ) -> RangeEncoderBuilder: ...
+
+class MultirangeEncoderBuilder:
+    def __init__(self, field: pyarrow.Field) -> None: ...
+    @classmethod
+    def new_with_output(
+        cls,
+        field: pyarrow.Field,
+        output: (
+            Int4Multirange
+            | Int8Multirange
+            | NumMultirange
+            | DateMultirange
+            | TsMultirange
+            | TstzMultirange
+        ),
+    ) -> MultirangeEncoderBuilder: ...
+
 class FixedSizeBinaryEncoderBuilder:
     def __init__(self, field: pyarrow.Field) -> None: ...
     @classmethod
@@ -448,6 +593,12 @@ EncoderBuilder = (
     | TimeTzEncoderBuilder
     | InternalCharEncoderBuilder
     | TidEncoderBuilder
+    | TsVectorEncoderBuilder
+    | TsQueryEncoderBuilder
+    | GeometricEncoderBuilder
+    | BitStringEncoderBuilder
+    | RangeEncoderBuilder
+    | MultirangeEncoderBuilder
     | FixedSizeBinaryEncoderBuilder
     | OidEncoderBuilder
     | UInt64EncoderBuilder

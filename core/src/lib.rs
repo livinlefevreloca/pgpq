@@ -7,17 +7,22 @@ use bytes::{Buf, BufMut, BytesMut};
 use error::ErrorKind;
 
 mod array;
+mod bit_string;
 mod buffer_view;
 pub(crate) mod decoders;
 pub mod encoders;
 pub mod error;
+mod geometric;
 mod inet;
 mod interval;
 mod numeric;
 pub mod pg_schema;
+mod range;
 mod struct_fields;
+mod text_search;
 mod tid;
 mod timetz;
+mod value_encoders;
 
 use crate::buffer_view::{BufferView, NULL_FIELD_LENGTH};
 use crate::decoders::{create_decoders, PostgresDecoder};

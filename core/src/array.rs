@@ -3,11 +3,12 @@
 //! An array of n dimensions maps to n nested Lists. Only the innermost List
 //! holds the elements. Each List above it holds offsets into the one below.
 
-use arrow_schema::{DataType, FieldRef};
+use arrow_schema::{DataType, Field, FieldRef};
 use bytes::{BufMut, BytesMut};
 
 use crate::buffer_view::BufferView;
 use crate::error::ErrorKind;
+use crate::pg_schema::{PostgresType, ARRAY_TYPNAME_PREFIX, PG_TYPE_METADATA_KEY};
 
 /// The first index of every dimension of an array pgpq reads or writes.
 pub(crate) const ARRAY_LOWER_BOUND: i32 = 1;
@@ -119,6 +120,19 @@ impl ArrayHeader {
     }
 }
 
+/// Whether a list field is a level of an array, rather than a value of a
+/// Postgres type that decodes to a list, such as tsvector or polygon.
+///
+/// A field's pg_type metadata names an array type for an array level. With no
+/// metadata, a list is an array level unless its shape is a Postgres type's.
+fn is_array_level(field: &Field) -> bool {
+    match field.metadata().get(PG_TYPE_METADATA_KEY) {
+        Some(typname) => typname.starts_with(ARRAY_TYPNAME_PREFIX),
+        None => PostgresType::try_from(field.data_type().clone())
+            .map_or(true, |pg_type| matches!(pg_type, PostgresType::List(_))),
+    }
+}
+
 /// The item fields of a nested List type, one per array dimension.
 ///
 /// The outermost is the field of the items of the column's own List. Each
@@ -143,11 +157,13 @@ impl ListLevels {
     }
 
     /// The levels from a list's item field down, following nested Lists and
-    /// LargeLists.
+    /// LargeLists while they are levels of the array.
     pub(crate) fn below(outer: FieldRef) -> Self {
         let mut inner = vec![];
         let mut level = &outer;
-        while let DataType::List(items) | DataType::LargeList(items) = level.data_type() {
+        while let (true, DataType::List(items) | DataType::LargeList(items)) =
+            (is_array_level(level), level.data_type())
+        {
             inner.push(items.clone());
             level = items;
         }
